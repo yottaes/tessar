@@ -8,7 +8,7 @@ edition = "2024"
 # Checked with `cargo +1.89 check --locked` on the published crates; 1.88 lacks `File::lock`.
 rust-version = "1.89"
 license = "MIT"
-repository = "https://github.com/ab7tr4ct/tessar"
+repository = "https://github.com/yottaes/tessar"
 # Only the crates that `cargo install tessar` needs override this; see their manifests.
 publish = false
 

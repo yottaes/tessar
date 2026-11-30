@@ -268,7 +268,7 @@ it uses the llama.cpp embedder (see below).
 ## Building from source
 
 ```sh
-git clone https://github.com/ab7tr4ct/tessar.git && cd tessar
+git clone https://github.com/yottaes/tessar.git && cd tessar
 cargo build --release -p tessar     # target/release/tessar
 target/release/tessar setup
 ```

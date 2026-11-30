@@ -60,23 +60,23 @@ mod tests {
     #[test]
     fn repository_name_from_remote_urls() {
         assert_eq!(
-            name("https://github.com/ab7tr4ct/tessar.git").as_deref(),
+            name("https://github.com/yottaes/tessar.git").as_deref(),
             Some("tessar")
         );
         assert_eq!(
-            name("https://github.com/ab7tr4ct/Tessar").as_deref(),
+            name("https://github.com/yottaes/Tessar").as_deref(),
             Some("tessar")
         );
         assert_eq!(
-            name("https://github.com/ab7tr4ct/tessar/").as_deref(),
+            name("https://github.com/yottaes/tessar/").as_deref(),
             Some("tessar")
         );
         assert_eq!(
-            name("https://github.com/ab7tr4ct/tessar.git/").as_deref(),
+            name("https://github.com/yottaes/tessar.git/").as_deref(),
             Some("tessar")
         );
         assert_eq!(
-            name("git@github.com:ab7tr4ct/tessar.git").as_deref(),
+            name("git@github.com:yottaes/tessar.git").as_deref(),
             Some("tessar")
         );
         assert_eq!(

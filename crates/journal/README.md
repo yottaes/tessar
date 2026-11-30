@@ -1,6 +1,6 @@
 # tessar-journal
 
-The file journal of [tessar](https://github.com/ab7tr4ct/tessar): an
+The file journal of [tessar](https://github.com/yottaes/tessar): an
 append-only log of commits in JSON Lines, one CRC-32 per line, fsync per
 commit. Implements `tessar_core::log::Log`.
 

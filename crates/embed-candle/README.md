@@ -1,6 +1,6 @@
 # tessar-embed-candle
 
-Pure-Rust embedder for [tessar](https://github.com/ab7tr4ct/tessar) on
+Pure-Rust embedder for [tessar](https://github.com/yottaes/tessar) on
 [candle](https://github.com/huggingface/candle): runs `voyage-4-nano`
 (GGUF, Q8_0) in-process, with no cmake and no C++. Implements
 `tessar_core::embed::Embedder`. Metal on macOS with the `metal` feature, CPU

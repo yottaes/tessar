@@ -189,4 +189,4 @@ searches all spaces by default and shows each hit's space.
 ## More
 
 The data model, the results, the library crates and the source are in the
-repository: <https://github.com/ab7tr4ct/tessar>.
+repository: <https://github.com/yottaes/tessar>.
