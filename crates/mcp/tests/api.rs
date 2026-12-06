@@ -12,7 +12,7 @@ use tessar_core::log::MemLog;
 use tessar_core::model::{Key, Origin, Timestamp};
 use tessar_core::store::{BodyDraft, FactDraft, Memory, Remember, Semantic};
 use tessar_mcp::api::Tessar;
-use tessar_mcp::args::{AboutArgs, LessonArgs, RecallArgs, RememberArgs, UpdateArgs};
+use tessar_mcp::args::{AboutArgs, ExpandArgs, LessonArgs, RecallArgs, RememberArgs, UpdateArgs};
 use tessar_mcp::when::{Calendar, DAY_MS, days_from_civil};
 
 const DIMS: usize = 64;
@@ -568,6 +568,7 @@ fn tools_carry_descriptions_and_schemas() {
         "about",
         "update",
         "lesson",
+        "expand",
     ] {
         let tool = server
             .get_tool(name)
@@ -1375,5 +1376,165 @@ fn the_date_is_the_calendars_day_not_the_utc_day() {
     assert!(
         list.contains("Lesson (2026-11-09): Near midnight."),
         "{list}"
+    );
+}
+
+fn expand(f: &Fixture, handles: serde_json::Value) -> Result<tessar_mcp::api::Rendered, String> {
+    f.api.expand_rendered(
+        serde_json::from_value::<ExpandArgs>(json!({ "handles": handles })).unwrap(),
+    )
+}
+
+#[test]
+fn expand_returns_facts_in_the_order_asked_in_recalls_line_format() {
+    let f = fixture();
+    let a = handle(
+        &remember(
+            &f,
+            json!({"facts": [{"kind": "statement", "text": "Alpha deploys on Fridays"}]}),
+        )
+        .unwrap(),
+    );
+    let b = handle(
+        &remember(
+            &f,
+            json!({"facts": [{"kind": "statement", "text": "Beta ships on Mondays"}]}),
+        )
+        .unwrap(),
+    );
+    let r = expand(&f, json!([b, a])).unwrap();
+    assert_eq!(
+        r.text,
+        format!(
+            "- {b} [2026-11-08] [tessar] Beta ships on Mondays\n- {a} [2026-11-08] [tessar] Alpha deploys on Fridays"
+        )
+    );
+    let hits = r.structured["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0]["id"], b.as_str());
+    assert_eq!(hits[0]["text"], "Beta ships on Mondays");
+    assert_eq!(hits[0]["space"], "tessar");
+    assert_eq!(hits[0]["current"], true);
+    // The line is the one recall prints, without the numbering and `found by`.
+    let recalled = recall(&f, json!({"query": "Alpha deploys on Fridays", "limit": 1})).unwrap();
+    assert!(recalled.contains(&format!(
+        "{a} [2026-11-08] [tessar] Alpha deploys on Fridays"
+    )));
+    // Spaces and repeats: one line per fact, a handle repeated once.
+    assert_eq!(expand(&f, json!([a, a])).unwrap().text.lines().count(), 1);
+}
+
+#[test]
+fn expand_shows_current_and_earlier_versions_like_recall() {
+    let f = fixture();
+    remember(
+        &f,
+        json!({"facts": [{"kind": "attribute", "subject": user(), "predicate": "lives_in",
+            "value": "Berlin", "text": "User lives in Berlin"}]}),
+    )
+    .unwrap();
+    f.clock.set(Timestamp::from_millis(
+        days_from_civil(2026, 11, 9) * DAY_MS,
+    ));
+    let out = remember(
+        &f,
+        json!({"facts": [{"kind": "attribute", "subject": user(), "predicate": "lives_in",
+            "value": "Oslo", "text": "User lives in Oslo"}]}),
+    )
+    .unwrap();
+    let current = handle(&out);
+    let r = expand(&f, json!([current])).unwrap();
+    assert!(
+        r.text
+            .contains("User lives in Oslo [current; earlier: Berlin (2026-11-08)]"),
+        "{}",
+        r.text
+    );
+    // The closed version reads as no longer current.
+    let old = expand(&f, json!(["f0"])).unwrap();
+    assert!(old.text.contains("no longer current"), "{}", old.text);
+}
+
+#[test]
+fn expand_names_what_it_cannot_read_and_fails_only_on_a_bad_list() {
+    let f = fixture();
+    let a = handle(
+        &remember(
+            &f,
+            json!({"facts": [{"kind": "statement", "text": "The api key is hunter2"}]}),
+        )
+        .unwrap(),
+    );
+    let kept = handle(
+        &remember(
+            &f,
+            json!({"facts": [{"kind": "statement", "text": "Alpha deploys on Fridays"}]}),
+        )
+        .unwrap(),
+    );
+    update(&f, json!({"fact": a, "reason": "redact"})).unwrap();
+    let r = expand(&f, json!([a, "f999", "nonsense", kept])).unwrap();
+    let lines: Vec<&str> = r.text.lines().collect();
+    assert_eq!(lines.len(), 4, "{}", r.text);
+    assert_eq!(lines[0], format!("- {a}: redacted"));
+    assert_eq!(lines[1], "- f999: not found");
+    assert!(lines[2].contains("not a handle"), "{}", lines[2]);
+    assert!(lines[3].contains("Alpha deploys on Fridays"));
+    assert!(!r.text.contains("hunter2"));
+    assert_eq!(r.structured["hits"].as_array().unwrap().len(), 1);
+
+    assert!(expand(&f, json!([])).unwrap_err().contains("empty"));
+    let many: Vec<String> = (0..21).map(|n| format!("f{n}")).collect();
+    assert!(expand(&f, json!(many)).unwrap_err().contains("at most 20"));
+    let twenty: Vec<String> = (0..20).map(|n| format!("f{n}")).collect();
+    assert!(expand(&f, json!(twenty)).is_ok());
+}
+
+#[test]
+fn expand_marks_a_statement_that_is_no_longer_current() {
+    let f = fixture();
+    let old = handle(
+        &remember(
+            &f,
+            json!({"facts": [{"kind": "statement", "text": "Alpha deploys on Fridays"}]}),
+        )
+        .unwrap(),
+    );
+    let wrong = handle(
+        &remember(
+            &f,
+            json!({"facts": [{"kind": "statement", "text": "Beta ships on Mondays"}]}),
+        )
+        .unwrap(),
+    );
+    let out = update(
+        &f,
+        json!({"fact": old, "reason": "changed", "text": "Alpha deploys on Thursdays"}),
+    )
+    .unwrap();
+    let new = handle(&out.replace(&old, ""));
+    update(&f, json!({"fact": wrong, "reason": "wrong"})).unwrap();
+    let r = expand(&f, json!([old, new, wrong])).unwrap();
+    let lines: Vec<&str> = r.text.lines().collect();
+    assert!(
+        lines[0].ends_with(&format!(
+            "Alpha deploys on Fridays [no longer current; now {new}]"
+        )),
+        "{}",
+        r.text
+    );
+    assert!(
+        lines[1].ends_with("Alpha deploys on Thursdays"),
+        "{}",
+        r.text
+    );
+    assert!(
+        lines[2].ends_with("Beta ships on Mondays [no longer current]"),
+        "{}",
+        r.text
+    );
+    assert_eq!(
+        r.structured["hits"][0]["text"],
+        format!("Alpha deploys on Fridays [no longer current; now {new}]")
     );
 }

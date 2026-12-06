@@ -22,7 +22,7 @@ use tessar_core::store::{
 use tessar_core::vocab;
 
 use crate::args::{
-    AboutArgs, Entity, Fact as FactArgs, FactKind, LessonArgs, RecallArgs, RecallSpace,
+    AboutArgs, Entity, ExpandArgs, Fact as FactArgs, FactKind, LessonArgs, RecallArgs, RecallSpace,
     RememberArgs, Space, UpdateArgs, UpdateReason,
 };
 use crate::lesson;
@@ -46,6 +46,9 @@ const AGENT: &str = "claude-code";
 
 /// The most facts `recall` returns.
 const MAX_LIMIT: usize = 50;
+
+/// The most handles `expand` takes.
+pub const MAX_EXPAND: usize = 20;
 
 /// How a redacted fact reads.
 const REDACTED: &str = "[redacted]";
@@ -1358,6 +1361,78 @@ impl Tessar {
         }
         Ok(Rendered {
             text: out,
+            structured: serde_json::json!({ "hits": hits }),
+        })
+    }
+
+    /// [`Self::detail`] for `expand`, which also reads closed versions: a
+    /// statement or event that is no longer current says so and names the
+    /// version that is (an attribute already says it in its annotation).
+    fn expanded_detail(&self, fact: &Fact, now: Timestamp) -> String {
+        let mut detail = self.detail(fact, now, true, None);
+        if !fact.is_current() && !matches!(fact.body, FactBody::Triple { .. }) {
+            match self.mem.current(fact.lineage) {
+                Some(now_fact) => {
+                    let _ = write!(detail, " [no longer current; now {}]", now_fact.id);
+                }
+                None => detail.push_str(" [no longer current]"),
+            }
+        }
+        detail
+    }
+
+    /// The `expand` tool.
+    pub fn expand(&self, args: ExpandArgs) -> Result<String, String> {
+        self.expand_rendered(args).map(|r| r.text)
+    }
+
+    /// The `expand` tool with the facts it found as JSON too, in the order
+    /// asked. A handle that names nothing, or a redacted fact, gets a line of
+    /// its own and no entry in the JSON; only a list of the wrong size fails.
+    pub fn expand_rendered(&self, args: ExpandArgs) -> Result<Rendered, String> {
+        let n = args.handles.len();
+        if n == 0 {
+            return Err(format!(
+                "`handles` is empty: give 1 to {MAX_EXPAND} handles like \"f12\""
+            ));
+        }
+        if n > MAX_EXPAND {
+            return Err(format!(
+                "`handles` has {n} entries: give at most {MAX_EXPAND}"
+            ));
+        }
+        let now = self.clock.now();
+        let mut seen = HashSet::new();
+        let mut lines = Vec::new();
+        let mut hits = Vec::new();
+        for raw in &args.handles {
+            let raw = raw.trim();
+            let Some(id) = parse_handle(raw) else {
+                lines.push(format!(
+                    "- {raw:?}: not a handle, use the leading `fNN` of a line from `recall` or `about`"
+                ));
+                continue;
+            };
+            if !seen.insert(id) {
+                continue;
+            }
+            match self.mem.fact(id) {
+                None => lines.push(format!("- {id}: not found")),
+                Some(fact) if fact.is_redacted() => lines.push(format!("- {id}: redacted")),
+                Some(fact) => {
+                    let detail = self.expanded_detail(&fact, now);
+                    lines.push(format!(
+                        "- {} [{}] [{}] {detail}",
+                        fact.id,
+                        self.calendar.ymd(fact.recorded_at),
+                        self.space_name(fact.space)
+                    ));
+                    hits.push(self.hit_json(&fact, detail, None));
+                }
+            }
+        }
+        Ok(Rendered {
+            text: lines.join("\n"),
             structured: serde_json::json!({ "hits": hits }),
         })
     }

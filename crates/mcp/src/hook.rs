@@ -83,6 +83,22 @@ const MAX_QUERY_CHARS: usize = 2000;
 /// instead of cut.
 const MIN_CUT: usize = 40;
 
+/// What the `prompt` hook in preview mode asks `recall` for.
+const PREVIEW_RECALL_LIMIT: usize = 40;
+
+/// The ordinary facts the preview block prints in full.
+const PREVIEW_FULL_MAX: usize = 2;
+
+/// Defaults of the preview tunables.
+pub const DEFAULT_PREVIEW_COUNT: usize = 20;
+pub const DEFAULT_PREVIEW_CHARS: usize = 90;
+pub const DEFAULT_PREVIEW_BUDGET: usize = 2600;
+pub const DEFAULT_PREVIEW_FULL_CHARS: usize = 400;
+
+const PREVIEW_HEADER: &str = "Memory (tessar) for this message: full facts first, then one-line \
+previews. Call `expand` with the handles you need (e.g. f412) to read them in full, or `recall` \
+to search for something else; ignore what you do not need.";
+
 const PROMPT_HEADER: &str = "Memory (tessar) relevant to this message; call `recall` for more:";
 /// The same for a subagent, whose context starts with its task.
 const AGENT_HEADER: &str = "Memory (tessar) relevant to this task; call `recall` for more:";
@@ -131,6 +147,27 @@ impl HookInput {
     }
 }
 
+/// What the `prompt` hook prints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HookMode {
+    /// The facts that pass the rules, in full.
+    #[default]
+    Full,
+    /// Lessons and a few facts in full, then one-line previews of the next
+    /// hits, to be read with `expand`.
+    Preview,
+}
+
+impl HookMode {
+    /// The name in the environment and the decision log.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Preview => "preview",
+        }
+    }
+}
+
 /// The tunables, from the environment.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Settings {
@@ -144,6 +181,17 @@ pub struct Settings {
     pub budget: usize,
     /// `TESSAR_HOOK_SESSION_BUDGET`.
     pub session_budget: usize,
+    /// `TESSAR_HOOK_MODE`: `full` or `preview`; anything else is `full`.
+    pub mode: HookMode,
+    /// `TESSAR_HOOK_PREVIEW_COUNT`: most previews.
+    pub preview_count: usize,
+    /// `TESSAR_HOOK_PREVIEW_CHARS`: characters of one preview's text.
+    pub preview_chars: usize,
+    /// `TESSAR_HOOK_PREVIEW_BUDGET`: characters of the whole preview block.
+    pub preview_budget: usize,
+    /// `TESSAR_HOOK_PREVIEW_FULL_CHARS`: characters of a fact printed in
+    /// full next to previews; a longer one is cut (`expand` reads the rest).
+    pub preview_full_chars: usize,
 }
 
 impl Default for Settings {
@@ -154,6 +202,11 @@ impl Default for Settings {
             entity_max: DEFAULT_ENTITY_MAX,
             budget: DEFAULT_BUDGET,
             session_budget: DEFAULT_SESSION_BUDGET,
+            mode: HookMode::Full,
+            preview_count: DEFAULT_PREVIEW_COUNT,
+            preview_chars: DEFAULT_PREVIEW_CHARS,
+            preview_budget: DEFAULT_PREVIEW_BUDGET,
+            preview_full_chars: DEFAULT_PREVIEW_FULL_CHARS,
         }
     }
 }
@@ -181,6 +234,22 @@ impl Settings {
             session_budget: env("TESSAR_HOOK_SESSION_BUDGET")
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(d.session_budget),
+            mode: match env("TESSAR_HOOK_MODE") {
+                Some(v) if v.trim().eq_ignore_ascii_case("preview") => HookMode::Preview,
+                _ => HookMode::Full,
+            },
+            preview_count: env("TESSAR_HOOK_PREVIEW_COUNT")
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(d.preview_count),
+            preview_chars: env("TESSAR_HOOK_PREVIEW_CHARS")
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(d.preview_chars),
+            preview_budget: env("TESSAR_HOOK_PREVIEW_BUDGET")
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(d.preview_budget),
+            preview_full_chars: env("TESSAR_HOOK_PREVIEW_FULL_CHARS")
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(d.preview_full_chars),
         }
     }
 }
@@ -228,6 +297,21 @@ impl Hit {
             self.recorded,
             self.space,
             one_line(&self.text)
+        )
+    }
+
+    /// `f12 [date] [space] text`: the line of `recall`, for a fact printed in
+    /// full next to previews, where the agent may want its handle.
+    fn handled_line(&self, max: usize) -> String {
+        cut(
+            &format!(
+                "{} [{}] [{}] {}",
+                self.id,
+                self.recorded,
+                self.space,
+                one_line(&self.text)
+            ),
+            max,
         )
     }
 
@@ -440,15 +524,17 @@ pub fn render_prompt_with_lessons(
     lessons: &[Hit],
     budget: usize,
 ) -> (String, Vec<String>, Vec<String>) {
-    render_with_header(PROMPT_HEADER, hits, lessons, budget)
+    render_with_header(PROMPT_HEADER, hits, lessons, budget, &Hit::line)
 }
 
-/// [`render_prompt_with_lessons`] under another `header`.
+/// [`render_prompt_with_lessons`] under another `header`, the ordinary
+/// facts printed by `ordinary_line`.
 fn render_with_header(
     header: &str,
     hits: &[Hit],
     lessons: &[Hit],
     budget: usize,
+    ordinary_line: &dyn Fn(&Hit) -> String,
 ) -> (String, Vec<String>, Vec<String>) {
     let head = header.chars().count() + 1;
     let full: Vec<String> = lessons.iter().map(Hit::lesson_line).collect();
@@ -459,7 +545,7 @@ fn render_with_header(
             .iter()
             .map(|l| l.chars().count() + 1)
             .sum::<usize>();
-    let ordinary: Vec<String> = hits.iter().map(Hit::line).collect();
+    let ordinary: Vec<String> = hits.iter().map(ordinary_line).collect();
     let ordinary_lines = fit(&ordinary, used, budget);
     if ordinary_lines.is_empty() && lesson_lines.is_empty() {
         return (String::new(), Vec::new(), Vec::new());
@@ -482,6 +568,87 @@ fn render_with_header(
         .map(String::as_str)
         .collect();
     (format!("{header}\n{}\n", lines.join("\n")), ids, cut_ids)
+}
+
+/// One preview line: `f12 · [space] text`, the text cut to `chars`
+/// characters (the ellipsis included) with no space left before the ellipsis.
+fn preview_line(hit: &Hit, chars: usize) -> String {
+    let text = cut(&one_line(&hit.text), chars);
+    let text = match text.strip_suffix('…') {
+        Some(head) => format!("{}…", head.trim_end()),
+        None => text,
+    };
+    format!("{} · [{}] {text}", hit.id, hit.space)
+}
+
+/// What [`render_preview`] printed.
+struct Previewed {
+    text: String,
+    /// The ids printed in full, lessons included.
+    full_ids: Vec<String>,
+    /// The lessons that were cut to their line.
+    cut_ids: Vec<String>,
+    /// The ids printed as previews.
+    preview_ids: Vec<String>,
+    /// Why the previews stopped before the candidates ran out.
+    stopped: Option<Hold>,
+}
+
+/// The preview block: `ordinary` (with their handles) and `lessons` in full,
+/// then a line for each of the `hits` that were not printed in full and are
+/// not in `shown`, in order, up to `settings.preview_count` and while the
+/// whole block stays within `settings.preview_budget` characters. Empty when
+/// nothing is printed.
+fn render_preview(
+    ordinary: &[Hit],
+    lessons: &[Hit],
+    hits: &[Hit],
+    shown: &HashSet<String>,
+    settings: &Settings,
+) -> Previewed {
+    let budget = settings.preview_budget;
+    let (full_text, full_ids, cut_ids) =
+        render_with_header(PREVIEW_HEADER, ordinary, lessons, budget, &|h| {
+            h.handled_line(settings.preview_full_chars)
+        });
+    let mut text = if full_text.is_empty() {
+        format!("{PREVIEW_HEADER}\n")
+    } else {
+        full_text
+    };
+    let mut used = text.chars().count();
+    // A fact that was due in full but did not fit may still get a preview.
+    let candidates = hits
+        .iter()
+        .filter(|h| !shown.contains(&h.id) && !full_ids.contains(&h.id));
+    let mut preview_ids = Vec::new();
+    let mut stopped = None;
+    for hit in candidates {
+        if preview_ids.len() >= settings.preview_count {
+            stopped = Some(Hold::OverLimit);
+            break;
+        }
+        let line = preview_line(hit, settings.preview_chars);
+        let len = line.chars().count() + 1;
+        if used + len > budget {
+            stopped = Some(Hold::OverBudget);
+            break;
+        }
+        text.push_str(&line);
+        text.push('\n');
+        used += len;
+        preview_ids.push(hit.id.clone());
+    }
+    if full_ids.is_empty() && preview_ids.is_empty() {
+        text.clear();
+    }
+    Previewed {
+        text,
+        full_ids,
+        cut_ids,
+        preview_ids,
+        stopped,
+    }
 }
 
 /// The text the `session` hook prints. `user` and `project` are the current
@@ -732,7 +899,8 @@ async fn pick(
             .collect()
     };
     let (ordinary, lessons) = (chosen(Verdict::Ordinary), chosen(Verdict::Lesson));
-    let (text, ids, cut_ids) = render_with_header(header, &ordinary, &lessons, settings.budget);
+    let (text, ids, cut_ids) =
+        render_with_header(header, &ordinary, &lessons, settings.budget, &Hit::line);
     let candidates = judged
         .into_iter()
         .map(|(h, verdict)| {
@@ -760,6 +928,72 @@ async fn pick(
     })
 }
 
+/// [`pick`] in preview mode: lessons as in full mode, at most
+/// [`PREVIEW_FULL_MAX`] ordinary facts that pass the rules in full, and a
+/// one-line preview of the other hits of the search, in its order, skipping
+/// what the session has seen in full. Only what was printed in full is in
+/// `ids`, so only that counts as shown.
+async fn pick_preview(
+    peer: &Peer<RoleClient>,
+    message: &str,
+    settings: &Settings,
+    shown: &HashSet<String>,
+) -> Result<Picked, String> {
+    let query: String = message.trim().chars().take(MAX_QUERY_CHARS).collect();
+    let found = structured(
+        peer,
+        "recall",
+        json!({ "query": query, "limit": PREVIEW_RECALL_LIMIT }),
+    )
+    .await?;
+    let mut judged = judge(parse_hits(&found), settings, shown, true);
+    limit_ordinary(&mut judged);
+    let chosen = |wanted: Verdict| -> Vec<Hit> {
+        judged
+            .iter()
+            .filter(|(_, v)| *v == wanted)
+            .map(|(h, _)| h.clone())
+            .collect()
+    };
+    let ordinary: Vec<Hit> = chosen(Verdict::Ordinary)
+        .into_iter()
+        .take(PREVIEW_FULL_MAX)
+        .collect();
+    let lessons = chosen(Verdict::Lesson);
+    // `judge` keeps the order of the hits.
+    let hits: Vec<Hit> = judged.into_iter().map(|(h, _)| h).collect();
+    let p = render_preview(&ordinary, &lessons, &hits, shown, settings);
+    let rows = hits
+        .into_iter()
+        .map(|h| {
+            let (decision, reason) = if p.full_ids.contains(&h.id) {
+                ("shown", None)
+            } else if p.preview_ids.contains(&h.id) {
+                ("preview", None)
+            } else if shown.contains(&h.id) {
+                ("held", Some(Hold::AlreadyShown.name()))
+            } else {
+                ("held", p.stopped.map(Hold::name))
+            };
+            Candidate {
+                lesson: h.is_lesson(),
+                cut: p.cut_ids.contains(&h.id),
+                id: h.id,
+                space: h.space,
+                channels: h.channels,
+                similarity: h.similarity,
+                decision,
+                reason,
+            }
+        })
+        .collect();
+    Ok(Picked {
+        text: p.text,
+        ids: p.full_ids,
+        candidates: rows,
+    })
+}
+
 /// [`prompt`] and what it decided about each fact it looked at.
 async fn prompt_traced(
     peer: &Peer<RoleClient>,
@@ -771,7 +1005,10 @@ async fn prompt_traced(
         return Ok((String::new(), Vec::new()));
     }
     let shown = read_shown(home, &input.session_id);
-    let picked = pick(peer, &input.prompt, settings, &shown, PROMPT_HEADER).await?;
+    let picked = match settings.mode {
+        HookMode::Full => pick(peer, &input.prompt, settings, &shown, PROMPT_HEADER).await?,
+        HookMode::Preview => pick_preview(peer, &input.prompt, settings, &shown).await?,
+    };
     if !picked.ids.is_empty()
         && let Err(e) = append_shown(home, &input.session_id, &picked.ids)
     {
@@ -1063,7 +1300,8 @@ pub async fn run_prompt_recorded(
             project,
             message_chars: input.prompt.chars().count(),
             message: decisions::clip_message(&input.prompt),
-            thresholds: thresholds(settings),
+            mode: settings.mode.name(),
+            thresholds: thresholds(settings, true),
             elapsed_ms: elapsed_ms(started),
             skipped,
             error,
@@ -1151,7 +1389,10 @@ where
         })
 }
 
-fn thresholds(settings: &Settings) -> Thresholds {
+/// The thresholds a run worked under; `prompt` runs in preview mode also
+/// log the preview tunables.
+fn thresholds(settings: &Settings, prompt: bool) -> Thresholds {
+    let preview = prompt && settings.mode == HookMode::Preview;
     Thresholds {
         min_similarity: settings.min_similarity,
         entity_min_similarity: settings.entity_min_similarity,
@@ -1159,6 +1400,10 @@ fn thresholds(settings: &Settings) -> Thresholds {
         lesson_min_similarity: LESSON_MIN_SIMILARITY,
         lesson_max: LESSON_MAX,
         budget: settings.budget,
+        preview_count: preview.then_some(settings.preview_count),
+        preview_chars: preview.then_some(settings.preview_chars),
+        preview_budget: preview.then_some(settings.preview_budget),
+        preview_full_chars: preview.then_some(settings.preview_full_chars),
     }
 }
 
@@ -1214,7 +1459,7 @@ pub async fn run_agent_recorded(
             key: key.to_owned(),
             brief_chars: brief.chars().count(),
             brief: decisions::clip_message(brief),
-            thresholds: thresholds(settings),
+            thresholds: thresholds(settings, false),
             elapsed_ms: elapsed_ms(started),
             skipped,
             error,
@@ -1539,6 +1784,201 @@ mod tests {
         assert_eq!(s.entity_max, 5);
         assert_eq!(s.budget, 200);
         assert_eq!(s.session_budget, 3000);
+    }
+
+    #[test]
+    fn preview_settings_from_env() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            Settings::from_env(move |k| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| (*v).to_owned())
+            })
+        };
+        let d = Settings::default();
+        assert_eq!(d.mode, HookMode::Full);
+        assert_eq!(
+            (d.preview_count, d.preview_chars, d.preview_budget),
+            (20, 90, 2600)
+        );
+        assert_eq!(
+            env(&[("TESSAR_HOOK_MODE", "preview")]).mode,
+            HookMode::Preview
+        );
+        assert_eq!(
+            env(&[("TESSAR_HOOK_MODE", " Preview ")]).mode,
+            HookMode::Preview
+        );
+        assert_eq!(env(&[("TESSAR_HOOK_MODE", "full")]).mode, HookMode::Full);
+        assert_eq!(env(&[("TESSAR_HOOK_MODE", "bogus")]).mode, HookMode::Full);
+        let s = env(&[
+            ("TESSAR_HOOK_PREVIEW_COUNT", "5"),
+            ("TESSAR_HOOK_PREVIEW_CHARS", "40"),
+            ("TESSAR_HOOK_PREVIEW_BUDGET", "nope"),
+            ("TESSAR_HOOK_PREVIEW_FULL_CHARS", "250"),
+        ]);
+        assert_eq!(s.preview_full_chars, 250);
+        assert_eq!(Settings::default().preview_full_chars, 400);
+        assert_eq!((s.preview_count, s.preview_chars), (5, 40));
+        assert_eq!(s.preview_budget, 2600);
+    }
+
+    fn preview_settings() -> Settings {
+        Settings {
+            mode: HookMode::Preview,
+            ..Settings::default()
+        }
+    }
+
+    fn numbered(n: usize) -> Vec<Hit> {
+        (0..n)
+            .map(|i| {
+                hit(
+                    &format!("f{i}"),
+                    Some(0.5),
+                    &["meaning"],
+                    &format!("note {i}"),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_preview_line_is_the_handle_the_space_and_the_cut_text() {
+        let short = hit("f12", None, &[], "A  short\nfact");
+        assert_eq!(preview_line(&short, 90), "f12 · [user] A short fact");
+        let long = hit("f7", None, &[], &"word ".repeat(40));
+        let line = preview_line(&long, 20);
+        assert_eq!(line, "f7 · [user] word word word word…");
+        assert_eq!(line.chars().count(), "f7 · [user] ".chars().count() + 20);
+        // No space is left before the ellipsis.
+        let spaced = hit("f2", None, &[], "ab cd ef gh");
+        assert_eq!(preview_line(&spaced, 7), "f2 · [user] ab cd…");
+        // Exactly as long as the limit: not cut.
+        let exact = hit("f1", None, &[], &"x".repeat(20));
+        assert!(!preview_line(&exact, 20).ends_with('…'));
+    }
+
+    #[test]
+    fn the_preview_block_is_full_facts_then_previews_in_order() {
+        let hits = numbered(5);
+        let p = render_preview(&hits[..1], &[], &hits, &HashSet::new(), &preview_settings());
+        let lines: Vec<&str> = p.text.lines().collect();
+        assert_eq!(lines[0], PREVIEW_HEADER);
+        assert_eq!(lines[1], "f0 [2026-11-08] [user] note 0");
+        // The fact printed in full is not previewed again.
+        assert_eq!(
+            &lines[2..],
+            [
+                "f1 · [user] note 1",
+                "f2 · [user] note 2",
+                "f3 · [user] note 3",
+                "f4 · [user] note 4"
+            ]
+        );
+        assert_eq!(p.full_ids, ["f0"]);
+        assert_eq!(p.preview_ids, ["f1", "f2", "f3", "f4"]);
+        assert_eq!(p.stopped, None);
+    }
+
+    #[test]
+    fn previews_skip_what_the_session_has_seen_and_stop_at_the_count() {
+        let hits = numbered(8);
+        let shown: HashSet<String> = ["f1".to_owned(), "f2".to_owned()].into();
+        let settings = Settings {
+            preview_count: 3,
+            ..preview_settings()
+        };
+        let p = render_preview(&[], &[], &hits, &shown, &settings);
+        assert_eq!(p.preview_ids, ["f0", "f3", "f4"]);
+        assert_eq!(p.stopped, Some(Hold::OverLimit));
+        assert!(p.full_ids.is_empty());
+    }
+
+    #[test]
+    fn the_preview_block_fits_its_budget() {
+        let hits = numbered(30);
+        let settings = Settings {
+            preview_budget: PREVIEW_HEADER.chars().count() + 1 + 2 * 20,
+            ..preview_settings()
+        };
+        let p = render_preview(&[], &[], &hits, &HashSet::new(), &settings);
+        assert!(
+            p.text.chars().count() <= settings.preview_budget,
+            "{}",
+            p.text
+        );
+        assert_eq!(p.preview_ids.len(), 2, "{}", p.text);
+        assert_eq!(p.stopped, Some(Hold::OverBudget));
+        // A full fact takes its room first: it is cut to what is left, and
+        // no preview fits after it.
+        let tight = Settings {
+            preview_budget: PREVIEW_HEADER.chars().count() + 1 + 60,
+            ..preview_settings()
+        };
+        let long = hit("f99", Some(0.9), &["meaning"], &"w ".repeat(400));
+        let p = render_preview(&[long], &[], &hits, &HashSet::new(), &tight);
+        assert_eq!(p.text.chars().count(), tight.preview_budget, "{}", p.text);
+        assert_eq!(p.full_ids, ["f99"]);
+        assert!(p.preview_ids.is_empty(), "{}", p.text);
+        assert_eq!(p.stopped, Some(Hold::OverBudget));
+    }
+
+    #[test]
+    fn a_long_full_fact_is_cut_and_leaves_room_for_previews() {
+        let hits = numbered(10);
+        let long = hit("f99", Some(0.9), &["meaning"], &"word ".repeat(150));
+        let p = render_preview(&[long], &[], &hits, &HashSet::new(), &preview_settings());
+        let line = p.text.lines().nth(1).unwrap();
+        assert!(
+            line.starts_with("f99 [2026-11-08] [user] word word"),
+            "{line}"
+        );
+        assert_eq!(line.chars().count(), 400);
+        assert!(line.ends_with('…'));
+        assert_eq!(p.full_ids, ["f99"]);
+        assert_eq!(p.preview_ids.len(), 10, "{}", p.text);
+        // A shorter limit applies too.
+        let short = Settings {
+            preview_full_chars: 50,
+            ..preview_settings()
+        };
+        let long = hit("f99", Some(0.9), &["meaning"], &"word ".repeat(150));
+        let p = render_preview(&[long], &[], &hits, &HashSet::new(), &short);
+        assert_eq!(p.text.lines().nth(1).unwrap().chars().count(), 50);
+    }
+
+    #[test]
+    fn lessons_are_printed_in_full_and_not_previewed() {
+        let hits = vec![
+            lesson("f3", Some(0.4), "read the journal first"),
+            hit("f4", Some(0.5), &["meaning"], "note 4"),
+        ];
+        let p = render_preview(&[], &hits[..1], &hits, &HashSet::new(), &preview_settings());
+        let lines: Vec<&str> = p.text.lines().collect();
+        assert_eq!(lines[1], "- lesson f3 [2026-11-08]: read the journal first");
+        assert_eq!(&lines[2..], ["f4 · [user] note 4"]);
+        assert_eq!(p.full_ids, ["f3"]);
+    }
+
+    #[test]
+    fn nothing_to_show_prints_nothing() {
+        let p = render_preview(&[], &[], &[], &HashSet::new(), &preview_settings());
+        assert!(p.text.is_empty());
+        let hits = numbered(3);
+        let seen: HashSet<String> = hits.iter().map(|h| h.id.clone()).collect();
+        let p = render_preview(&[], &[], &hits, &seen, &preview_settings());
+        assert!(p.text.is_empty());
+        let none = Settings {
+            preview_count: 0,
+            ..preview_settings()
+        };
+        assert!(
+            render_preview(&[], &[], &hits, &HashSet::new(), &none)
+                .text
+                .is_empty()
+        );
     }
 
     fn ids(hits: Vec<Hit>) -> Vec<String> {

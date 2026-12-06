@@ -22,11 +22,13 @@
 //! starts and may go stale if the MCP process outlives a `/clear`; a call
 //! the client cancels after the journal write leaves no tool record.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use rmcp::model::{CallToolResponse, CallToolResult, JsonObject};
 use serde_json::Value;
 
+use crate::api::MAX_EXPAND;
 use crate::written::{WriteOutcome, Written, WrittenFact};
 
 use crate::decisions::{
@@ -184,7 +186,7 @@ fn choice_arg(args: &JsonObject, name: &str, allowed: &[&str]) -> Option<String>
 
 /// Words the tools' own messages put in backticks: names of arguments,
 /// values and tools. Anything else in backticks may be the caller's text.
-const BACKTICK_WORDS: [&str; 38] = [
+const BACKTICK_WORDS: [&str; 40] = [
     "query",
     "fact",
     "facts",
@@ -214,6 +216,7 @@ const BACKTICK_WORDS: [&str; 38] = [
     "wrong",
     "redact",
     "all",
+    "handles",
     "statement",
     "attribute",
     "event",
@@ -221,6 +224,7 @@ const BACKTICK_WORDS: [&str; 38] = [
     "recall",
     "update",
     "about",
+    "expand",
     "lesson",
     "vocabulary",
 ];
@@ -268,11 +272,14 @@ fn unquote(text: &str) -> String {
     out
 }
 
-/// `f12`, when `s` is a fact handle.
+/// `f12`, when `s` is a fact handle, spelled as `update` and `expand` accept
+/// it (`F12` and `f012` are `f12`).
 fn handle_arg(s: &str) -> Option<String> {
-    let digits = s.trim().strip_prefix('f')?;
-    (!digits.is_empty() && digits.len() <= 10 && digits.bytes().all(|b| b.is_ascii_digit()))
-        .then(|| format!("f{digits}"))
+    let digits = s.trim().strip_prefix(['f', 'F'])?;
+    if digits.is_empty() || digits.len() > 10 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u64>().ok().map(|n| format!("f{n}"))
 }
 
 /// The space a call named, or the one its tool defaults to.
@@ -303,6 +310,7 @@ fn failed_detail(tool: &str, args: &JsonObject) -> ToolDetail {
     match tool {
         "recall" => recall_detail(args, Vec::new()),
         "about" => about_detail(args, Vec::new()),
+        "expand" => expand_detail(args, 0),
         "remember" | "lesson" => ToolDetail::Write {
             fact_count: fact_count(tool, args),
             facts: Vec::new(),
@@ -346,6 +354,23 @@ fn about_detail(args: &JsonObject, handles: Vec<String>) -> ToolDetail {
     }
 }
 
+/// The handles of an `expand` call that are handles, without repeats; at
+/// most [`MAX_EXPAND`] entries of the list are read.
+fn expand_detail(args: &JsonObject, found: usize) -> ToolDetail {
+    let mut seen = HashSet::new();
+    let handles = args
+        .get("handles")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(MAX_EXPAND)
+        .filter_map(Value::as_str)
+        .filter_map(handle_arg)
+        .filter(|h| seen.insert(h.clone()))
+        .collect();
+    ToolDetail::Expand { handles, found }
+}
+
 fn update_detail(args: &JsonObject, done: Option<(String, Option<String>)>) -> ToolDetail {
     let (outcome, new_handle) = match done {
         Some((outcome, new)) => (Some(outcome), new),
@@ -383,6 +408,7 @@ fn describe(
             args,
             hits_of(structured).into_iter().map(|h| h.id).collect(),
         ),
+        "expand" => expand_detail(args, hits_of(structured).len()),
         "remember" | "lesson" => ToolDetail::Write {
             fact_count: fact_count(tool, args),
             facts: written_facts(written, fact_count(tool, args)),

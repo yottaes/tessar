@@ -761,3 +761,55 @@ async fn write_tools_return_text_only_without_a_log_too() {
     drop(client);
     daemon.shutdown().await;
 }
+
+#[tokio::test]
+async fn an_expand_call_is_logged_with_its_handles_and_no_fact_text() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(home.path(), Some(home.path()));
+    let client = session(home.path(), "alpha", Some("sess-7")).await;
+    call(
+        &client,
+        "remember",
+        json!({"facts": [{"kind": "statement", "text": FACT}]}),
+    )
+    .await;
+    let read = call(
+        &client,
+        "expand",
+        json!({"handles": ["f0", "f9", "F000", "oops", "f09"]}),
+    )
+    .await;
+    assert_ne!(read.is_error, Some(true));
+    let empty = call(&client, "expand", json!({"handles": []})).await;
+    assert_eq!(empty.is_error, Some(true));
+
+    let all = lines(home.path(), 3).await;
+    for line in &all {
+        assert!(!line.contains("quokka"), "{line}");
+    }
+    let records = parse(&all);
+    let expands: Vec<&Value> = records.iter().filter(|r| r["tool"] == "expand").collect();
+    assert_eq!(expands.len(), 2);
+    let ok = expands.iter().find(|r| r["failed"] == false).unwrap();
+    assert_eq!(ok["handles"], json!(["f0", "f9"]));
+    assert_eq!(ok["found"], 1);
+    // A long list is read only as far as the tool does.
+    let many: Vec<String> = (0..30).map(|n| format!("f{n}")).collect();
+    call(&client, "expand", json!({"handles": many})).await;
+    let all = lines(home.path(), 4).await;
+    let long = parse(&all)
+        .into_iter()
+        .find(|r| {
+            r["tool"] == "expand"
+                && r["failed"] == true
+                && r["handles"].as_array().unwrap().len() == 20
+        })
+        .expect("the oversized call is recorded with 20 handles");
+    assert_eq!(long["handles"][19], "f19");
+    assert_eq!(ok["session"], "sess-7");
+    let failed = expands.iter().find(|r| r["failed"] == true).unwrap();
+    assert_eq!(failed["handles"], json!([]));
+    assert_eq!(failed["found"], 0);
+    assert!(failed["error"].as_str().unwrap().contains("empty"));
+    daemon.shutdown().await;
+}

@@ -94,6 +94,9 @@ The tool descriptions are the agent's manual.
   and synonyms.
 - `about`: lists the facts about one entity; `history: true` includes
   replaced, closed and corrected versions.
+- `expand`: reads 1 to 20 facts in full by their handles `fNN`, in the
+  format of `recall`; an unknown or redacted handle gets a line saying so.
+  Read-only.
 - `update`: marks a fact, by its handle `fNN`, as `changed` (it was true
   and no longer is), `wrong` (it never was) or `redact` (its content is
   destroyed), optionally writing the replacement.
@@ -111,7 +114,10 @@ a hook prints nothing and exits with status 0, so a memory that is down
 never blocks a prompt.
 
 - `prompt` (`UserPromptSubmit`): prints the facts and lessons that fit
-  the user's message.
+  the user's message. With `TESSAR_HOOK_MODE=preview` it prints lessons and
+  at most two facts in full, then one-line previews of the next hits; the
+  agent reads the ones it needs with `expand`. The session's `.shown` file
+  records only what was printed in full.
 - `session` (`SessionStart`): prints a short summary of what memory holds.
 - `agent` (`PreToolUse` on the `Agent` tool) and `subagent`
   (`SubagentStart`): give a subagent the memory that fits its brief. The
@@ -163,6 +169,11 @@ without a vector are embedded.
 | `TESSAR_HOOK_ENTITY_MIN_SIMILARITY` | Smallest similarity of a hit found through an entity named in the prompt, default `0.35`. |
 | `TESSAR_HOOK_ENTITY_MAX` | Most hits that pass by the entity rule alone, default `2`. |
 | `TESSAR_HOOK_BUDGET` | Characters the `prompt` hook may print, default `1500`. |
+| `TESSAR_HOOK_MODE` | `full` (default) or `preview`, see the `prompt` hook above; anything else is `full`. |
+| `TESSAR_HOOK_PREVIEW_COUNT` | Most previews in `preview` mode, default `20`. |
+| `TESSAR_HOOK_PREVIEW_CHARS` | Characters of a fact in its preview, default `90`. |
+| `TESSAR_HOOK_PREVIEW_FULL_CHARS` | Characters of a fact the `prompt` hook prints in full in `preview` mode, longer ones are cut, default `400`. |
+| `TESSAR_HOOK_PREVIEW_BUDGET` | Characters the `prompt` hook may print in `preview` mode, default `2600`. |
 | `TESSAR_HOOK_SESSION_BUDGET` | Characters the `session` hook may print, default `3000`. |
 
 ## Where data lives

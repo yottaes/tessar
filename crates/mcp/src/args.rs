@@ -140,6 +140,13 @@ pub struct AboutArgs {
     pub history: Option<bool>,
 }
 
+/// Input of `expand`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct ExpandArgs {
+    /// The handles of the facts to read in full, 1 to 20: the leading `fNN` of a line from `recall`, `about` or a memory block, for example ["f12", "f40"].
+    pub handles: Vec<String>,
+}
+
 /// Why a fact is updated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]

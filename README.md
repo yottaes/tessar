@@ -93,8 +93,8 @@ which also drops any change made to the file since. If
 `~/.claude`. `~/.tessar` holds the journal, so keep a copy of it if you
 may want the memory back.
 
-After that Claude Code has six tools: `remember`, `lesson`, `recall`,
-`vocabulary`, `update` and `about`. The tool descriptions are the agent's
+After that Claude Code has seven tools: `remember`, `lesson`, `recall`,
+`vocabulary`, `update`, `about` and `expand`. The tool descriptions are the agent's
 manual. Memory lives in `~/.tessar/journal.jsonl`; the project space is
 named after the repository's `origin`. `tessar mcp` talks to a daemon
 that holds the memory and the model for all sessions; it starts the

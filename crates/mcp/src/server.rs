@@ -14,7 +14,7 @@ use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler, tool, tool_handler, tool_router};
 
 use crate::api::{Rendered, Tessar};
-use crate::args::{AboutArgs, LessonArgs, RecallArgs, RememberArgs, UpdateArgs};
+use crate::args::{AboutArgs, ExpandArgs, LessonArgs, RecallArgs, RememberArgs, UpdateArgs};
 use crate::tool_log::{ToolLog, take_written};
 
 const INSTRUCTIONS: &str = "\
@@ -80,6 +80,13 @@ List everything memory holds about one entity (a person, project, place, thing),
 first: every fact in which it is the subject, the value, a participant or a mention. The \
 person you work for is {key: \"user\", kind: \"person\"}. With `history: true` every version \
 of a changed fact is listed, not only the current one. Each line starts with `fNN`, the fact's handle for `update`.";
+
+const EXPAND: &str = "\
+Read facts in full by handle. Take the handles `fNN` from the start of a line of `recall`, `about` \
+or a memory block that shows one-line previews (they may be cut short with `…`). Give 1 to 20; the \
+facts come back in that order, each line reading `fNN [date recorded] [space] fact`, followed by \
+`[current; earlier: value (date), ...]` when a property changed over time. A handle that names no \
+fact, or a redacted one, gets a line saying so and does not fail the call. Read-only.";
 
 const UPDATE: &str = "\
 Say that a fact in memory is outdated or wrong. Nothing is ever deleted: the old version stays \
@@ -223,6 +230,16 @@ impl TessarServer {
         Parameters(args): Parameters<UpdateArgs>,
     ) -> Result<CallToolResult, String> {
         self.blocking(move |api| api.update_rendered(args))
+            .await
+            .map(Self::structured)
+    }
+
+    #[tool(description = EXPAND)]
+    async fn expand(
+        &self,
+        Parameters(args): Parameters<ExpandArgs>,
+    ) -> Result<CallToolResult, String> {
+        self.blocking(move |api| api.expand_rendered(args))
             .await
             .map(Self::structured)
     }

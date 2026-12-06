@@ -90,6 +90,15 @@ pub struct Thresholds {
     pub lesson_min_similarity: f64,
     pub lesson_max: usize,
     pub budget: usize,
+    /// The preview tunables, logged by a `prompt` run in preview mode only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview_chars: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview_budget: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview_full_chars: Option<usize>,
 }
 
 /// What became of one fact the hook looked at.
@@ -104,10 +113,12 @@ pub struct Candidate {
     pub lesson: bool,
     /// A lesson printed shortened to fit its line.
     pub cut: bool,
-    /// `shown` or `held`.
+    /// `shown` (in full), `preview` (one line) or `held`.
     pub decision: &'static str,
     /// Why it was held: `below_threshold`, `already_shown`, `over_limit` or
-    /// `over_budget`.
+    /// `over_budget`. In preview mode a fact that was neither shown nor
+    /// previewed is `already_shown`, or `over_limit` (the preview count was
+    /// reached) or `over_budget` (the next preview did not fit).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<&'static str>,
 }
@@ -122,6 +133,8 @@ pub struct PromptRecord {
     pub message_chars: usize,
     /// The message cut to [`MAX_MESSAGE_CHARS`].
     pub message: String,
+    /// `full` or `preview`: what the hook was set to print.
+    pub mode: &'static str,
     pub thresholds: Thresholds,
     pub elapsed_ms: u64,
     /// Why the hook stayed silent on purpose: `short_message` or
@@ -269,6 +282,12 @@ pub enum ToolDetail {
         entity: ToolEntity,
         history: bool,
         handles: Vec<String>,
+    },
+    Expand {
+        /// The handles asked for that are handles, in order, without repeats.
+        handles: Vec<String>,
+        /// How many of them named a readable fact.
+        found: usize,
     },
     /// `remember` and `lesson`.
     Write {

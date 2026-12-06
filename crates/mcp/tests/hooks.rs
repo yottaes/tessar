@@ -1623,3 +1623,190 @@ fn the_binaries_new_hooks_print_only_what_they_should() {
     let help = String::from_utf8_lossy(&help.stdout);
     assert!(help.contains("prompt|session|agent|subagent"), "{help}");
 }
+
+fn preview_settings() -> Settings {
+    Settings {
+        mode: hook::HookMode::Preview,
+        ..Settings::default()
+    }
+}
+
+async fn crane_notes(hook: &Hook, n: usize) {
+    for i in 0..n {
+        remember(
+            hook,
+            "project",
+            &format!("the harbour crane schedule note {i}"),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn preview_mode_prints_two_full_facts_then_previews_and_remembers_only_the_full_ones() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(home.path(), None);
+    let hook = connect(home.path(), "alpha").await;
+    crane_notes(&hook, 12).await;
+    let stdin = stdin_for("s", "the harbour crane schedule note");
+    let (out, _) = run_logged(home.path(), &stdin, &preview_settings()).await;
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(
+        lines[0].starts_with("Memory (tessar) for this message"),
+        "{out}"
+    );
+    assert!(lines[0].contains("`expand`"));
+    let full: Vec<&&str> = lines
+        .iter()
+        .filter(|l| l.starts_with("f") && l.contains(" [20"))
+        .collect();
+    let previews: Vec<&&str> = lines.iter().filter(|l| l.contains(" · [alpha] ")).collect();
+    assert_eq!(full.len(), 2, "{out}");
+    assert_eq!(previews.len(), 10, "{out}");
+    // Full lines come before previews, and a preview carries a handle.
+    assert!(
+        lines[1].starts_with('f') && lines[1].contains(" [20"),
+        "{out}"
+    );
+    assert!(previews[0].starts_with('f'));
+    assert!(out.chars().count() <= 2600);
+
+    let recs = records(home.path());
+    let r = &recs[0];
+    assert_eq!(r["mode"], "preview");
+    assert_eq!(r["printed_chars"], out.chars().count());
+    let decisions = |d: &str| {
+        r["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["decision"] == d)
+            .count()
+    };
+    assert_eq!(
+        (decisions("shown"), decisions("preview"), decisions("held")),
+        (2, 10, 0)
+    );
+
+    // Only what was printed in full is remembered for the session.
+    let shown = hook::read_shown(home.path(), "s");
+    assert_eq!(shown.len(), 2, "{shown:?}");
+
+    // The next run: the two are not printed again, in full or as previews;
+    // the previews of the first run were not remembered and come back.
+    let (again, _) = run_logged(home.path(), &stdin, &preview_settings()).await;
+    for id in &shown {
+        assert!(!again.contains(&format!("{id} · ")), "{again}");
+    }
+    let full_again = again
+        .lines()
+        .filter(|l| l.starts_with("f") && l.contains(" [20"))
+        .count();
+    assert_eq!(full_again, 2, "{again}");
+    let recs = records(home.path());
+    assert!(
+        recs[1]["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["reason"] == "already_shown")
+    );
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn preview_mode_prints_nothing_when_there_is_nothing_to_show() {
+    let (home, daemon, hook) = with_memory().await;
+    let stdin = stdin_for("s", "in which language should the user be talked to");
+    // No preview allowed and nothing passes in full: an empty block, not a
+    // lone header.
+    let none = Settings {
+        min_similarity: 2.0,
+        entity_min_similarity: 2.0,
+        preview_count: 0,
+        ..preview_settings()
+    };
+    let (out, _) = run_logged(home.path(), &stdin, &none).await;
+    assert!(out.is_empty(), "{out}");
+    let recs = records(home.path());
+    assert_eq!(recs[0]["mode"], "preview");
+    assert_eq!(recs[0]["printed_chars"], 0);
+    assert_eq!(recs[0]["thresholds"]["preview_count"], 0);
+    assert_eq!(recs[0]["thresholds"]["preview_chars"], 90);
+    assert_eq!(recs[0]["thresholds"]["preview_budget"], 2600);
+    assert_eq!(recs[0]["thresholds"]["preview_full_chars"], 400);
+
+    // Full mode: the same record as before, plus its mode and no preview
+    // thresholds.
+    run_logged(
+        home.path(),
+        &stdin_for("t", "in which language should the user be talked to"),
+        &Settings::default(),
+    )
+    .await;
+    let recs = records(home.path());
+    assert_eq!(recs[1]["mode"], "full");
+    assert!(recs[1]["thresholds"].get("preview_count").is_none());
+    assert!(recs[1]["thresholds"].get("preview_full_chars").is_none());
+    assert!(
+        recs[1]["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["decision"] != "preview")
+    );
+    drop(hook);
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn preview_mode_prints_a_lesson_in_full() {
+    let (home, daemon, hook) = with_memory().await;
+    remember_lesson(
+        &hook,
+        "project",
+        "Lesson (2026-11-09): when the journal checksum fails, read the journal first",
+    )
+    .await;
+    let (out, _) = run_logged(
+        home.path(),
+        &stdin_for("s", "the journal checksum fails again today"),
+        &preview_settings(),
+    )
+    .await;
+    assert!(out.contains("- lesson f"), "{out}");
+    assert!(out.contains("read the journal first"), "{out}");
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn expand_reads_what_a_preview_shows() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(home.path(), None);
+    let hook = connect(home.path(), "alpha").await;
+    let long = format!("the harbour crane schedule note {}", "detail ".repeat(30));
+    remember(&hook, "project", &long).await;
+    let settings = Settings {
+        preview_chars: 40,
+        // No fact passes in full: only previews.
+        min_similarity: 2.0,
+        entity_min_similarity: 2.0,
+        ..preview_settings()
+    };
+    let (out, _) = run_logged(
+        home.path(),
+        &stdin_for("s", "the harbour crane schedule note"),
+        &settings,
+    )
+    .await;
+    let preview = out.lines().nth(1).unwrap();
+    assert!(
+        preview.starts_with("f0 · [alpha] the harbour crane"),
+        "{out}"
+    );
+    assert!(preview.ends_with('…'));
+    let r = call(&hook, "expand", json!({"handles": ["f0"]})).await;
+    let text = r.content[0].as_text().unwrap().text.clone();
+    assert!(text.contains(long.trim()), "{text}");
+    daemon.shutdown().await;
+}
