@@ -41,6 +41,16 @@ left to you:
 3. It merges four hooks into `~/.claude/settings.json`, leaving the rest
    of the file as it is, and keeps the old file next to it as
    `settings.json.tessar-backup-<UTC time>`. It asks first.
+4. If `~/.codex` (or `$CODEX_HOME`) exists, it does the same for Codex:
+   registers the server with `codex mcp add` and merges two hooks
+   (`UserPromptSubmit`, `SessionStart`) into `hooks.json` there, keeping
+   the old file as `hooks.json.tessar-backup-<UTC time>`. It asks first.
+   Codex does not run a new or changed hook until you trust it, so
+   afterwards run `/hooks` in Codex and review the tessar hooks.
+   An existing `tessar` entry with other settings in `config.toml` is
+   not replaced (`codex mcp add` would drop them): `setup` says what to
+   change in it by hand. `--no-claude` and `--no-codex` leave a client
+   out.
 
 The first step does not ask. Without a terminal the answer to a question
 is no, and `setup` prints the command to run by hand; `--yes` answers
@@ -48,10 +58,13 @@ yes. `tessar setup --dry-run` changes nothing and prints what it would
 do. Every step is idempotent, so running it again is safe. The exit
 status is 0 when everything requested is done or was in place, 1 when a
 step failed and 2 when some steps were left to you. Afterwards restart
-Claude Code (or run `/mcp` in it).
+Claude Code (or run `/mcp` in it) and Codex.
 
 Prerequisites: Rust 1.89 or newer, `curl`, and the Claude Code CLI
-(`claude`) on `PATH`. Tested on macOS with Apple Silicon; Linux is
+(`claude`) on `PATH`; on a machine with Codex only, run
+`tessar setup --no-claude`, otherwise the Claude Code steps are attempted
+(the registration fails without `claude`, and `~/.claude/settings.json`
+is created). Tested on macOS with Apple Silicon; Linux is
 untested. If you decline a step, or `claude` is missing, do it by hand
 (`setup` prints the command it could not run):
 
@@ -72,6 +85,10 @@ claude mcp add --scope user tessar -- "$(command -v tessar)" mcp
 
 # the hooks: print the snippet, merge it into ~/.claude/settings.json
 tessar hook config
+
+# Codex: the server, and the hooks to merge into ~/.codex/hooks.json
+codex mcp add tessar -- "$(command -v tessar)" mcp
+tessar hook config --codex
 ```
 
 To undo the installation:
@@ -79,6 +96,7 @@ To undo the installation:
 ```sh
 tessar daemon stop                    # if a daemon is running
 claude mcp remove tessar --scope user
+codex mcp remove tessar               # if Codex was set up
 rm -r ~/.tessar                       # the memory itself: its journal too
 cargo uninstall tessar
 ```
@@ -90,7 +108,9 @@ and take the four tessar hooks (`PreToolUse`, `SessionStart`,
 `settings.json.tessar-backup-<UTC time>` that `setup` left beside it,
 which also drops any change made to the file since. If
 `CLAUDE_CONFIG_DIR` is set, Claude Code's files are there, not in
-`~/.claude`. `~/.tessar` holds the journal, so keep a copy of it if you
+`~/.claude`. For Codex, take the two tessar hooks (`UserPromptSubmit`,
+`SessionStart`) out of `~/.codex/hooks.json` (or `$CODEX_HOME`) the same
+way. `~/.tessar` holds the journal, so keep a copy of it if you
 may want the memory back.
 
 After that Claude Code has seven tools: `remember`, `lesson`, `recall`,
@@ -170,7 +190,8 @@ in meaning to it (at most two per prompt).
 subagent memory that fits its brief: the first picks the facts and leaves them
 in a short-lived file in `~/.tessar/hooks/`, the second hands them to the
 agent. When several unnamed agents of one type run in parallel, one may
-receive another's memory.
+receive another's memory. The subagent hooks are Claude Code only; for Codex
+`tessar hook config --codex` prints `prompt` and `session` alone.
 
 **Forgetting and privacy.** `update` can mark a fact as changed, as never
 true (`wrong`) or destroy its content (`redact`). Because the journal is

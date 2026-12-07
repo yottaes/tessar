@@ -34,6 +34,7 @@ sha2 = "0.10"
 tempfile = "3.23"
 thiserror = "2.0.21"
 tokio = { version = "1", features = ["rt-multi-thread", "io-std", "io-util", "net", "signal", "time", "sync", "macros"] }
+toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 ureq = { version = "3.5.1", features = ["json"] }
 
 [workspace.lints.rust]

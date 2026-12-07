@@ -77,26 +77,33 @@ USAGE:
                                drop the vector cache. Stops the daemon first;
                                the next session starts it again
     tessar hook prompt|session|agent|subagent [--home DIR]
-                               Claude Code hooks: read the hook JSON on stdin,
-                               print context for the model on stdout. `agent`
-                               (PreToolUse on Agent) prints nothing: it leaves
-                               the memory for `subagent` (SubagentStart)
-    tessar hook config         print the hooks snippet for ~/.claude/settings.json
+                               Claude Code and Codex hooks: read the hook JSON
+                               on stdin, print context for the model on stdout.
+                               `agent` (PreToolUse on Agent) prints nothing: it
+                               leaves the memory for `subagent` (SubagentStart);
+                               both are Claude Code only
+    tessar hook config [--codex]
+                               print the hooks snippet for ~/.claude/settings.json,
+                               or with --codex for ~/.codex/hooks.json
     tessar setup [--yes] [--dry-run] [--no-models] [--no-mcp] [--no-hooks]
-                 [--allow-unverified] [--home DIR]
+                 [--no-claude] [--no-codex] [--allow-unverified] [--home DIR]
                                install: download the embedding model into DIR/models
                                (with curl, checked against pinned SHA-256 sums),
                                register this binary as the `tessar` MCP server of
                                Claude Code (user scope) and merge the hooks into
-                               ~/.claude/settings.json. Each step is idempotent;
-                               registering and editing settings ask first (--yes
-                               answers yes; without a terminal the answer is no
-                               and the manual command is printed); --dry-run
-                               changes nothing. Exit status: 0 when every step
-                               is done or was in place, 1 when one failed, 2
-                               when some were left to you (declined, no claude).
-                               --home needs --no-mcp --no-hooks: the registered
-                               commands use the default home
+                               ~/.claude/settings.json. When ~/.codex (or
+                               $CODEX_HOME) exists it does the same for Codex:
+                               `codex mcp add` and ~/.codex/hooks.json; Codex then
+                               wants the hooks trusted with /hooks. Each step is
+                               idempotent; registering and editing settings ask
+                               first (--yes answers yes; without a terminal the
+                               answer is no and the manual command is printed);
+                               --dry-run changes nothing. Exit status: 0 when
+                               every step is done or was in place, 1 when one
+                               failed (also a missing claude), 2 when some were
+                               left to you (declined, no codex). --home needs
+                               --no-mcp --no-hooks (or --no-claude --no-codex):
+                               the registered commands use the default home
     tessar --version           print the build id
     tessar --help              show this text
 
@@ -256,6 +263,8 @@ enum HookKind {
     Agent,
     Subagent,
     Config,
+    /// `config --codex`.
+    ConfigCodex,
 }
 
 fn main() -> ExitCode {
@@ -501,6 +510,8 @@ fn parse_setup(
         models: true,
         mcp: true,
         hooks: true,
+        claude: true,
+        codex: true,
         allow_unverified: false,
     };
     let mut it = args.iter();
@@ -515,6 +526,8 @@ fn parse_setup(
             "--no-models" => opts.models = false,
             "--no-mcp" => opts.mcp = false,
             "--no-hooks" => opts.hooks = false,
+            "--no-claude" => opts.claude = false,
+            "--no-codex" => opts.codex = false,
             "--allow-unverified" => opts.allow_unverified = true,
             other => return Err(format!("unexpected argument `{other}`\n\n{USAGE}")),
         }
@@ -531,7 +544,11 @@ fn parse_setup(
     let default = env("HOME")
         .filter(|h| !h.is_empty())
         .map(|h| PathBuf::from(h).join(".tessar"));
-    if explicit && (opts.mcp || opts.hooks) && default.as_deref() != Some(home.as_path()) {
+    if explicit
+        && (opts.mcp || opts.hooks)
+        && (opts.claude || opts.codex)
+        && default.as_deref() != Some(home.as_path())
+    {
         return Err(format!(
             "setup registers the MCP server and the hooks without a home, so they would use \
              ~/.tessar, not {}.\nSet up the models there with --no-mcp --no-hooks, or leave \
@@ -546,7 +563,7 @@ fn parse_hook(
     args: &[String],
     env: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Result<Cli, String> {
-    let kind = match args.first().map(String::as_str) {
+    let mut kind = match args.first().map(String::as_str) {
         Some("prompt") => HookKind::Prompt,
         Some("session") => HookKind::Session,
         Some("agent") => HookKind::Agent,
@@ -566,13 +583,17 @@ fn parse_hook(
                 home = Some(PathBuf::from(it.next().ok_or("--home needs a directory")?));
             }
             a if a.starts_with("--home=") => home = Some(PathBuf::from(&a["--home=".len()..])),
+            "--codex" if matches!(kind, HookKind::Config | HookKind::ConfigCodex) => {
+                kind = HookKind::ConfigCodex;
+            }
+            "--codex" => return Err(format!("--codex goes with `hook config` only\n\n{USAGE}")),
             other => return Err(format!("unexpected argument `{other}`\n\n{USAGE}")),
         }
     }
     let home = match (home, kind) {
         (Some(home), _) => home,
         // The snippet needs no memory directory.
-        (None, HookKind::Config) => PathBuf::new(),
+        (None, HookKind::Config | HookKind::ConfigCodex) => PathBuf::new(),
         (None, _) => default_home(env)?,
     };
     Ok(Cli::Hook { home, kind })
@@ -1149,10 +1170,17 @@ fn run_setup(home: &Path, opts: setup::Options, yes: bool) -> ExitCode {
 /// memory being down must not block the user's prompt (status 2 would).
 fn run_hook(home: &Path, kind: HookKind) -> ExitCode {
     use std::io::{Read, Write};
-    if kind == HookKind::Config {
+    if matches!(kind, HookKind::Config | HookKind::ConfigCodex) {
         return match std::env::current_exe() {
             Ok(exe) => {
-                print!("{}", hook::config_snippet(&exe));
+                print!(
+                    "{}",
+                    if kind == HookKind::Config {
+                        hook::config_snippet(&exe)
+                    } else {
+                        hook::codex_config_snippet(&exe)
+                    }
+                );
                 ExitCode::SUCCESS
             }
             Err(e) => fail(&format!("cannot find my own binary: {e}")),
@@ -1468,6 +1496,8 @@ mod tests {
             models: true,
             mcp: true,
             hooks: true,
+            claude: true,
+            codex: true,
             allow_unverified: false,
         };
         assert_eq!(
@@ -1487,6 +1517,8 @@ mod tests {
                     "--no-models",
                     "--no-mcp",
                     "--no-hooks",
+                    "--no-claude",
+                    "--no-codex",
                     "--allow-unverified",
                     "--home",
                     "/h"
@@ -1501,6 +1533,8 @@ mod tests {
                     models: false,
                     mcp: false,
                     hooks: false,
+                    claude: false,
+                    codex: false,
                     allow_unverified: true
                 },
                 yes: true
@@ -1521,6 +1555,14 @@ mod tests {
             p(
                 &["setup", "--no-mcp", "--no-hooks"],
                 &[("HOME", "/u"), ("TESSAR_HOME", "/h")]
+            )
+            .is_ok()
+        );
+        // Nothing registered, nothing that needs the default home.
+        assert!(
+            p(
+                &["setup", "--home", "/h", "--no-claude", "--no-codex"],
+                &[("HOME", "/u")]
             )
             .is_ok()
         );
@@ -1552,6 +1594,22 @@ mod tests {
                 ..
             }
         ));
+        assert!(matches!(
+            p(&["hook", "config", "--codex"], &[]).unwrap(),
+            Cli::Hook {
+                kind: HookKind::ConfigCodex,
+                ..
+            }
+        ));
+        assert!(matches!(
+            p(&["hook", "config", "--codex", "--codex"], &[]).unwrap(),
+            Cli::Hook {
+                kind: HookKind::ConfigCodex,
+                ..
+            }
+        ));
+        assert!(p(&["hook", "prompt", "--codex"], &[("HOME", "/u")]).is_err());
+        assert!(p(&["hook", "session", "--codex"], &[("HOME", "/u")]).is_err());
         assert!(matches!(
             p(&["hook", "agent"], &[("HOME", "/u")]).unwrap(),
             Cli::Hook {

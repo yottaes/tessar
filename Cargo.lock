@@ -2390,6 +2390,7 @@ dependencies = [
  "tessar-embed-candle",
  "tessar-journal",
  "tokio",
+ "toml_edit",
 ]
 
 [[package]]

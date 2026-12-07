@@ -18,7 +18,9 @@ tessar setup
 ```
 
 Rust 1.89 or newer, `curl` and the Claude Code CLI (`claude`) are
-needed. `tessar setup` does three things, in this order, and ends each
+needed; on a machine with Codex only, run `tessar setup --no-claude`,
+otherwise the Claude Code steps are attempted (the registration fails
+without `claude`, and `~/.claude/settings.json` is created). `tessar setup` does these things, in this order, and ends each
 with one line (done, in place, would, skipped or FAILED):
 
 1. Downloads the embedding model (about 375 MB) and its tokenizer
@@ -29,17 +31,27 @@ with one line (done, in place, would, skipped or FAILED):
 3. Merges four hooks into `~/.claude/settings.json`, leaving the rest of
    the file as it is, after copying the old file to
    `settings.json.tessar-backup-<UTC time>` beside it. It asks first.
+4. If `~/.codex` (or `$CODEX_HOME`) exists, does the same for Codex:
+   registers the server with `codex mcp add` and merges two hooks
+   (`UserPromptSubmit`, `SessionStart`) into `hooks.json` there, after
+   copying the old file to `hooks.json.tessar-backup-<UTC time>`. It
+   asks first. Codex does not run a new or changed hook until you trust
+   it: run `/hooks` in Codex and review the tessar hooks. An existing
+   `tessar` entry with other settings in `config.toml` is not replaced
+   (`codex mcp add` would drop them): `setup` says what to change in it
+   by hand.
 
 Options: `--yes` answers yes to the questions (without a terminal the
 answer is no, and the command to run by hand is printed), `--dry-run`
-changes nothing, `--no-models`, `--no-mcp` and `--no-hooks` skip a step,
-and `--allow-unverified` accepts a model or tokenizer file whose SHA-256
-differs from the pinned one. `--home DIR` is accepted only together with
-`--no-mcp --no-hooks`, because the registered server and hooks use the
-default home. The exit status is 0 when every requested step is done or
+changes nothing, `--no-models`, `--no-mcp` and `--no-hooks` skip a step
+(the last two for both clients), `--no-claude` and `--no-codex` skip a
+client, and `--allow-unverified` accepts a model or tokenizer file whose SHA-256
+differs from the pinned one. `--home DIR` is accepted only when nothing is
+registered (`--no-mcp --no-hooks`, or `--no-claude --no-codex`), because the
+registered server and hooks use the default home. The exit status is 0 when every requested step is done or
 was in place, 1 when one failed and 2 when some were left to you. Run it
 again at any time: every step is idempotent. Afterwards restart Claude
-Code, or run `/mcp` in it.
+Code, or run `/mcp` in it, and restart Codex.
 
 ### By hand
 
@@ -52,6 +64,10 @@ curl -L --fail -o ~/.tessar/models/voyage-4-nano/tokenizer.json \
 
 claude mcp add --scope user tessar -- "$(command -v tessar)" mcp
 tessar hook config      # prints the hooks; merge them into ~/.claude/settings.json
+
+# Codex
+codex mcp add tessar -- "$(command -v tessar)" mcp
+tessar hook config --codex   # merge into ~/.codex/hooks.json
 ```
 
 The SHA-256 sums that `setup` checks are
@@ -65,6 +81,7 @@ the tokenizer.
 ```sh
 tessar daemon stop                    # if a daemon is running
 claude mcp remove tessar --scope user
+codex mcp remove tessar               # if Codex was set up
 rm -r ~/.tessar                       # the memory itself, journal included
 cargo uninstall tessar
 ```
@@ -74,7 +91,9 @@ Then take the four tessar hooks (`PreToolUse`, `SessionStart`,
 put back the `settings.json.tessar-backup-<UTC time>` file that `setup`
 left, which also drops any later change to the settings. If
 `CLAUDE_CONFIG_DIR` is set, Claude Code's files are in that directory
-instead of `~/.claude`.
+instead of `~/.claude`. For Codex, take the two tessar hooks
+(`UserPromptSubmit`, `SessionStart`) out of `~/.codex/hooks.json` (or
+`$CODEX_HOME`) the same way.
 
 ## Tools
 
@@ -108,8 +127,10 @@ journal is append-only, the text stays in `journal.jsonl` until
 
 ## Hooks
 
-Hooks are Claude Code settings, not part of the MCP server; `setup`
-installs them and `tessar hook config` prints them. Whatever goes wrong,
+Hooks are Claude Code and Codex settings, not part of the MCP server;
+`setup` installs them and `tessar hook config` prints them
+(`tessar hook config --codex` for Codex, which gets `prompt` and `session`
+only: the subagent hooks are Claude Code only). Whatever goes wrong,
 a hook prints nothing and exits with status 0, so a memory that is down
 never blocks a prompt.
 
@@ -142,9 +163,9 @@ tessar redact fNN... [--purge] [--home DIR]
 tessar lesson "TEXT" [--space project|user] [--home DIR]
 tessar purge [--home DIR]
 tessar hook prompt|session|agent|subagent [--home DIR]
-tessar hook config
+tessar hook config [--codex]
 tessar setup [--yes] [--dry-run] [--no-models] [--no-mcp] [--no-hooks]
-             [--allow-unverified] [--home DIR]
+             [--no-claude] [--no-codex] [--allow-unverified] [--home DIR]
 tessar --version
 tessar --help
 ```

@@ -1,16 +1,23 @@
-//! `tessar setup`: the three steps a new user does by hand, in this order.
+//! `tessar setup`: the steps a new user does by hand, in this order.
 //!
 //! 1. the embedding model and its tokenizer into `<home>/models/`,
 //! 2. the MCP server registered with Claude Code (user scope),
-//! 3. the hooks of `tessar hook config` merged into `settings.json`.
+//! 3. the hooks of `tessar hook config` merged into `settings.json`,
+//! 4. the same two for Codex, when its home exists: the server registered
+//!    through `codex mcp add`, the hooks of `tessar hook config --codex`
+//!    merged into `hooks.json`.
 //!
 //! Every step is idempotent and ends with one line: done, in place, would
 //! (a dry run), skipped or failed. The outside world is behind three small
 //! seams ([`Fetcher`], [`Runner`], [`Prompt`]) and the paths in [`Plan`], so
 //! the logic runs in tests without a network, a `claude` or a real home.
-//! Nothing here opens the journal or starts the daemon, and `claude` is run
-//! only to add or remove a registration: never `claude mcp get` or `list`,
-//! which connect to the servers and would start `tessar mcp`.
+//! Nothing here opens the journal or starts the daemon, and `claude` and
+//! `codex` are run only to add a registration (or, for `claude`, to remove
+//! one). Neither is asked `mcp get` or `list`: `claude mcp get` connects to
+//! the servers and would start `tessar mcp`, and for Codex the registration
+//! is read from `config.toml` instead, so that nothing can connect to the
+//! server. Codex does not run a new or changed hook until the user trusts it
+//! with `/hooks`, which setup cannot do: it says so at the end.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -21,10 +28,11 @@ use std::process::{Command, Stdio};
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 
-use crate::hook::shell_word;
+use crate::hook::{codex_config_snippet, config_snippet, shell_word};
 use crate::private;
 use registry::{Lookup, Registration};
 
+mod codex;
 mod registry;
 mod settings;
 
@@ -163,6 +171,10 @@ pub struct Options {
     pub models: bool,
     pub mcp: bool,
     pub hooks: bool,
+    /// Set up Claude Code (MCP and hooks, as far as those are on).
+    pub claude: bool,
+    /// Set up Codex (MCP and hooks, as far as those are on).
+    pub codex: bool,
     pub allow_unverified: bool,
 }
 
@@ -195,6 +207,10 @@ pub struct Plan {
     pub cwd: PathBuf,
     /// What `~` and `$HOME` mean in a hook command.
     pub user_home: Option<PathBuf>,
+    /// Codex's home (`$CODEX_HOME`, else `~/.codex`) when it is a directory.
+    pub codex_home: Option<PathBuf>,
+    /// Where Codex's home was looked for, for the message when it is not there.
+    pub codex_looked_at: PathBuf,
     pub files: Vec<ModelFile>,
     pub now: DateTime<Utc>,
 }
@@ -222,6 +238,9 @@ impl Plan {
                 )
             }
         };
+        let codex_looked_at = non_empty("CODEX_HOME")
+            .or_else(|| hook_home.as_ref().map(|h| h.join(".codex")))
+            .unwrap_or_else(|| PathBuf::from("~/.codex"));
         let models = home.join("models");
         Ok(Plan {
             home: home.to_owned(),
@@ -229,6 +248,8 @@ impl Plan {
             settings,
             claude_json,
             cwd,
+            codex_home: codex_looked_at.is_dir().then(|| codex_looked_at.clone()),
+            codex_looked_at,
             user_home: hook_home,
             files: vec![
                 ModelFile {
@@ -283,7 +304,7 @@ pub enum Outcome {
     /// Every requested step is done or was already in place: exit 0.
     Complete,
     /// No step failed, but some were left to the user (declined, no terminal
-    /// to ask on, no `claude`, an unreadable registration): exit 2, so that a
+    /// to ask on, no `codex`, an unreadable registration): exit 2, so that a
     /// script does not take an unfinished install for a finished one.
     Incomplete,
     /// A step failed: exit 1.
@@ -300,6 +321,15 @@ impl Outcome {
     }
 }
 
+/// Which client the step being run belongs to, for the closing lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Models,
+    Claude,
+    CodexMcp,
+    CodexHooks,
+}
+
 /// One run of `tessar setup`.
 pub struct Setup<'a> {
     pub plan: &'a Plan,
@@ -309,7 +339,14 @@ pub struct Setup<'a> {
     pub prompt: &'a mut dyn Prompt,
     pub out: &'a mut dyn Write,
     failed: bool,
-    changed: bool,
+    /// A step of the models or of Claude Code failed (not one of Codex's).
+    failed_claude: bool,
+    section: Section,
+    changed_models: bool,
+    changed_claude: bool,
+    changed_codex: bool,
+    /// Codex hooks were added or updated: they need the user's trust.
+    changed_codex_hooks: bool,
     pending: bool,
 }
 
@@ -330,7 +367,12 @@ impl<'a> Setup<'a> {
             prompt,
             out,
             failed: false,
-            changed: false,
+            failed_claude: false,
+            section: Section::Models,
+            changed_models: false,
+            changed_claude: false,
+            changed_codex: false,
+            changed_codex_hooks: false,
             pending: false,
         }
     }
@@ -347,13 +389,17 @@ impl<'a> Setup<'a> {
                 self.model_file(file);
             }
         }
-        if self.opts.mcp {
+        self.section = Section::Claude;
+        if self.opts.mcp && self.opts.claude {
             self.say("MCP server");
             self.mcp();
         }
-        if self.opts.hooks {
+        if self.opts.hooks && self.opts.claude {
             self.say("hooks");
             self.hooks();
+        }
+        if self.opts.codex && (self.opts.mcp || self.opts.hooks) {
+            self.codex();
         }
         if self.failed {
             self.say("some steps failed: see the lines marked FAILED above.");
@@ -361,10 +407,26 @@ impl<'a> Setup<'a> {
             self.say("some steps were left to you: run the commands printed above, then run");
             self.say("`tessar setup` again to check.");
         }
-        if !self.opts.dry_run && !self.failed {
-            if self.changed {
+        if !self.opts.dry_run {
+            // New models are loaded by every client this run sets up.
+            let codex_set_up = self.opts.codex && self.plan.codex_home.is_some();
+            let claude = self.changed_claude || (self.changed_models && self.opts.claude);
+            let codex = self.changed_codex || (self.changed_models && codex_set_up);
+            // Each client's lines matter even when a step of the other failed.
+            if claude && !self.failed_claude {
                 self.say("next: restart Claude Code (or run /mcp there to reconnect the server).");
-            } else if !self.pending {
+            }
+            if codex {
+                self.say("next: restart Codex.");
+            }
+            if self.changed_codex_hooks {
+                self.say(
+                    "Codex does not run new or changed hooks until you trust them: run /hooks",
+                );
+                self.say("in Codex and review the tessar hooks.");
+            }
+            let changed = claude || codex || self.changed_models;
+            if !changed && !self.failed && !self.pending {
                 self.say("nothing to change: everything requested is already in place.");
             }
         }
@@ -382,8 +444,21 @@ impl<'a> Setup<'a> {
     /// One result line; continuation lines of `text` are indented.
     fn report(&mut self, status: Status, label: &str, text: &str) {
         match status {
-            Status::Failed => self.failed = true,
-            Status::Done => self.changed = true,
+            Status::Failed => {
+                self.failed = true;
+                if matches!(self.section, Section::Models | Section::Claude) {
+                    self.failed_claude = true;
+                }
+            }
+            Status::Done => match self.section {
+                Section::Models => self.changed_models = true,
+                Section::Claude => self.changed_claude = true,
+                Section::CodexMcp => self.changed_codex = true,
+                Section::CodexHooks => {
+                    self.changed_codex = true;
+                    self.changed_codex_hooks = true;
+                }
+            },
             Status::Skipped => self.pending = true,
             Status::InPlace | Status::Would => {}
         }
@@ -695,7 +770,7 @@ impl<'a> Setup<'a> {
             Ok(o) => Err(format!(
                 "`claude {}` failed: {}",
                 redacted(&args),
-                o.stderr.trim()
+                scrub(o.stderr.trim(), &args)
             )),
             Err(RunError::NotFound) => Err("`claude` was not found on PATH".to_owned()),
             Err(RunError::Other(e)) => Err(format!("cannot run `claude`: {e}")),
@@ -705,13 +780,31 @@ impl<'a> Setup<'a> {
     // -- hooks
 
     fn hooks(&mut self) {
-        let label = "settings.json";
-        let path = match resolve_settings(&self.plan.settings) {
+        let plan = self.plan;
+        let target = HooksTarget {
+            label: "settings.json",
+            client: "Claude Code",
+            path: &plan.settings,
+            snippet: config_snippet(&plan.exe),
+            config_command: "tessar hook config",
+            kinds: "prompt|session|agent|subagent",
+            secrets: true,
+        };
+        self.hooks_in(&target);
+    }
+
+    /// Merges the hooks of `target` into its file.
+    fn hooks_in(&mut self, target: &HooksTarget<'_>) {
+        let label = target.label;
+        let path = match resolve_settings(target.path) {
             Ok(path) => path,
             Err(e) => return self.report(Status::Failed, label, &e),
         };
         let shown = path.display().to_string();
-        let manual = format!("Merge the output of `tessar hook config` into {shown} by hand.");
+        let manual = format!(
+            "Merge the output of `{}` into {shown} by hand.",
+            target.config_command
+        );
         let original = match fs::read_to_string(&path) {
             Ok(text) => Some(text),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
@@ -721,6 +814,7 @@ impl<'a> Setup<'a> {
         };
         let merged = match settings::merge_for(
             original.as_deref(),
+            &target.snippet,
             &self.plan.exe,
             self.plan.user_home.as_deref(),
         ) {
@@ -735,28 +829,39 @@ impl<'a> Setup<'a> {
                 let text = format!("the hooks are in {shown}");
                 self.report(Status::InPlace, label, &text);
             }
-            return self.conflicts(&merged, &shown);
+            return self.conflicts(&merged, &shown, target);
         }
         let what = merged.describe();
         let backup = backup_path(&path, self.plan.now);
         if self.opts.dry_run {
             self.report(Status::Would, label, &format!("{what} in {shown}"));
-            return self.conflicts(&merged, &shown);
+            return self.conflicts(&merged, &shown, target);
         }
         let mut question = format!("{} in {shown}?", capitalise(&what));
         if original.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+            let secrets = if target.secrets {
+                " (it holds the same secrets as settings.json)"
+            } else {
+                ""
+            };
             let _ = write!(
                 question,
-                " The old file is kept as {} (it holds the same secrets as settings.json).",
+                " The old file is kept as {}{secrets}.",
                 backup.display()
             );
         }
         if !self.prompt.confirm(&question) {
             let text = format!("not confirmed. To do it by hand:\n{manual}");
             self.report(Status::Skipped, label, &text);
-            return self.conflicts(&merged, &shown);
+            return self.conflicts(&merged, &shown, target);
         }
-        match write_settings(&path, original.as_deref(), &merged.text, &backup) {
+        match write_settings(
+            &path,
+            original.as_deref(),
+            &merged.text,
+            &backup,
+            target.client,
+        ) {
             Ok(saved) => {
                 let mut text = format!("{what} in {shown}");
                 if saved {
@@ -766,27 +871,248 @@ impl<'a> Setup<'a> {
             }
             Err(e) => self.report(Status::Failed, label, &format!("{e}\n{manual}")),
         }
-        self.conflicts(&merged, &shown);
+        self.conflicts(&merged, &shown, target);
     }
 
     /// Hooks that look like tessar's but were left alone.
-    fn conflicts(&mut self, merged: &settings::Merged, shown: &str) {
+    fn conflicts(&mut self, merged: &settings::Merged, shown: &str, target: &HooksTarget<'_>) {
         if merged.conflicts.is_empty() {
             return;
         }
         let text = format!(
             "in {shown} the tessar hook for {} is in a form I do not rewrite (a wrapper, \
              a redirect, a pipe); it is left as it is and no second one is added.\nMake it \
-             `{} hook <prompt|session|agent|subagent>` yourself, or remove it and run again.",
+             `{} hook <{}>` yourself, or remove it and run again.",
             merged.conflicts.join(", "),
-            self.plan.exe.display()
+            self.plan.exe.display(),
+            target.kinds
         );
-        self.report(Status::Failed, "settings.json", &text);
+        self.report(Status::Failed, target.label, &text);
+    }
+
+    // -- Codex
+
+    fn codex(&mut self) {
+        let plan = self.plan;
+        let Some(home) = &plan.codex_home else {
+            let looked = plan.codex_looked_at.display();
+            if self.opts.claude {
+                self.say(&format!(
+                    "Codex: no {looked} directory, nothing to set up there."
+                ));
+            } else {
+                let text = format!(
+                    "not found at {looked}. Run Codex once to create it, or set CODEX_HOME \
+                     to where it lives."
+                );
+                self.report(Status::Skipped, "Codex", &text);
+            }
+            return;
+        };
+        if self.opts.mcp {
+            self.say("Codex MCP server");
+            self.section = Section::CodexMcp;
+            self.codex_mcp(home);
+        }
+        if self.opts.hooks {
+            self.say("Codex hooks");
+            self.section = Section::CodexHooks;
+            let target = HooksTarget {
+                label: "hooks.json",
+                client: "Codex",
+                path: &home.join("hooks.json"),
+                snippet: codex_config_snippet(&plan.exe),
+                config_command: "tessar hook config --codex",
+                kinds: "prompt|session",
+                secrets: false,
+            };
+            self.hooks_in(&target);
+        }
+    }
+
+    fn codex_mcp(&mut self, home: &Path) {
+        let exe = self.plan.exe.display().to_string();
+        let config = home.join("config.toml");
+        let add = format!("codex mcp add {SERVER} -- {} mcp", shell_word(&exe));
+        let entry = match codex::read(&config) {
+            codex::Lookup::Unknown(why) => {
+                let text = format!(
+                    "cannot tell whether a `{SERVER}` server is registered ({why}).\n\
+                     If it is not, register it by hand:\n{add}"
+                );
+                return self.report(Status::Skipped, SERVER, &text);
+            }
+            codex::Lookup::Absent => None,
+            codex::Lookup::Found(entry) => Some(entry),
+        };
+        let mut old = None;
+        if let Some(entry) = &entry {
+            if entry.is_setup_of(&self.plan.exe) {
+                return self.report(Status::InPlace, SERVER, &format!("registered with {exe}"));
+            }
+            let Some(command) = &entry.command else {
+                // `codex mcp add` would replace it, and it cannot be put back.
+                let text = format!(
+                    "`{SERVER}` is registered as a server that is not a local command; not \
+                     replacing that.\nRemove it by hand, then register this binary:\n\
+                     codex mcp remove {SERVER}\n{add}"
+                );
+                return self.report(Status::Skipped, SERVER, &text);
+            };
+            let command = codex::invocation(command, &entry.args);
+            if !entry.other_keys.is_empty() {
+                // `codex mcp add` replaces the whole entry and drops these.
+                let text = format!(
+                    "`{SERVER}` is registered as {command} with other settings ({}) that \
+                     `codex mcp add` would drop; not replacing it.\n{}",
+                    entry.other_keys.join(", "),
+                    codex::edit_by_hand(&config, &exe)
+                );
+                return self.report(Status::Skipped, SERVER, &text);
+            }
+            old = Some(command);
+        }
+        // `codex mcp add` replaces the entry in one step, so the old one's
+        // environment is given again (it may hold `TESSAR_HOME`); only the
+        // names are ever shown.
+        let env: &[(String, String)] = entry.as_ref().map_or(&[], |e| &e.env);
+        let names = env
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let kept = if env.is_empty() {
+            String::new()
+        } else {
+            format!("the environment variables {names} are kept")
+        };
+        let note = if env.is_empty() {
+            String::new()
+        } else {
+            format!(" ({kept})")
+        };
+        let mut manual = add.clone();
+        if !env.is_empty() {
+            let _ = write!(
+                manual,
+                "\n(give it the environment variables {names} again, with --env NAME=VALUE)"
+            );
+        }
+        let (question, would) = match &old {
+            None => (
+                format!("Register the MCP server `{SERVER}` with Codex at {exe}?"),
+                format!("register it at {exe}"),
+            ),
+            Some(old) => (
+                format!(
+                    "The MCP server `{SERVER}` is registered with Codex as {old}. Replace it \
+                     with {exe}?{note}"
+                ),
+                format!("replace {old} with {exe}{note}"),
+            ),
+        };
+        if self.opts.dry_run {
+            return self.report(Status::Would, SERVER, &would);
+        }
+        if !self.prompt.confirm(&question) {
+            let text = format!("not confirmed. To do it by hand:\n{manual}");
+            return self.report(Status::Skipped, SERVER, &text);
+        }
+        let by_hand = if entry.is_some() {
+            codex::edit_by_hand(&config, &exe)
+        } else {
+            format!(
+                "Add this to {}:\n{}",
+                config.display(),
+                codex::toml_entry(&exe)
+            )
+        };
+        let (status, text) = self.codex_add(&exe, env, &kept, &manual, &by_hand);
+        self.report(status, SERVER, &text);
+    }
+
+    /// Runs `codex mcp add` with the environment `env` and says how it went.
+    fn codex_add(
+        &self,
+        exe: &str,
+        env: &[(String, String)],
+        kept: &str,
+        manual: &str,
+        by_hand: &str,
+    ) -> (Status, String) {
+        let mut args: Vec<String> = ["mcp", "add", SERVER].map(str::to_owned).into();
+        for (name, value) in env {
+            args.extend(["--env".to_owned(), format!("{name}={value}")]);
+        }
+        args.extend(["--".to_owned(), exe.to_owned(), "mcp".to_owned()]);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        match self.runner.run("codex", &args) {
+            Ok(o) if o.success => {
+                let mut text = format!("registered with {exe}");
+                if !kept.is_empty() {
+                    let _ = write!(text, "\n{kept}");
+                }
+                (Status::Done, text)
+            }
+            Ok(o) => (
+                Status::Failed,
+                format!(
+                    "`codex {}` failed: {}\nBy hand:\n{manual}",
+                    redacted(&args),
+                    scrub(o.stderr.trim(), &args)
+                ),
+            ),
+            Err(RunError::NotFound) => (
+                Status::Skipped,
+                format!("`codex` was not found on PATH. {by_hand}"),
+            ),
+            Err(RunError::Other(e)) => (
+                Status::Failed,
+                format!("cannot run `codex`: {e}\nBy hand:\n{manual}"),
+            ),
+        }
     }
 }
 
-/// The arguments for display: the value of every `-e NAME=VALUE` is hidden,
-/// since it may be a secret.
+/// A file of hooks to merge into: where it is and what to say about it.
+struct HooksTarget<'t> {
+    /// `settings.json` or `hooks.json`, as the result line calls it.
+    label: &'static str,
+    /// Who else writes the file.
+    client: &'static str,
+    path: &'t Path,
+    /// The hooks wanted, as `tessar hook config` prints them.
+    snippet: String,
+    /// The command whose output is merged by hand.
+    config_command: &'static str,
+    /// The hook kinds named when a hook is left alone.
+    kinds: &'static str,
+    /// Whether the file holds secrets, so that its backup does too.
+    secrets: bool,
+}
+
+/// The values of every `-e NAME=VALUE` and `--env NAME=VALUE` in `args`.
+fn env_values<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    args.windows(2)
+        .filter(|w| matches!(w[0], "-e" | "--env"))
+        .filter_map(|w| w[1].split_once('=').map(|(_, v)| v))
+        .filter(|v| !v.is_empty())
+        .collect()
+}
+
+/// `text`, a command's stderr, without the environment values it was given:
+/// a command may echo a rejected argument. The longest value goes first, so
+/// that a value that is part of another does not leave the rest of it behind.
+fn scrub(text: &str, args: &[&str]) -> String {
+    let mut values = env_values(args);
+    values.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    values
+        .into_iter()
+        .fold(text.to_owned(), |t, v| t.replace(v, "\u{2026}"))
+}
+
+/// The arguments for display: the value of every `-e NAME=VALUE` and
+/// `--env NAME=VALUE` is hidden, since it may be a secret.
 fn redacted(args: &[&str]) -> String {
     let mut shown = Vec::with_capacity(args.len());
     let mut after_env = false;
@@ -795,7 +1121,7 @@ fn redacted(args: &[&str]) -> String {
             (true, Some((name, _))) => format!("{name}=\u{2026}"),
             _ => (*arg).to_owned(),
         });
-        after_env = *arg == "-e";
+        after_env = matches!(*arg, "-e" | "--env");
     }
     shown.join(" ")
 }
@@ -878,13 +1204,17 @@ fn write_settings(
     original: Option<&str>,
     text: &str,
     backup: &Path,
+    client: &str,
 ) -> Result<bool, String> {
-    let dir = path.parent().ok_or("settings.json has no directory")?;
+    let shown = path.display();
+    let dir = path
+        .parent()
+        .ok_or_else(|| format!("{shown} has no directory"))?;
     fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
-        .ok_or("settings.json has no name")?;
+        .ok_or_else(|| format!("{shown} has no name"))?;
     let temp = dir.join(format!("{name}.tessar-tmp"));
 
     let prepared = write_file(&temp, text, false)
@@ -908,7 +1238,7 @@ fn write_settings(
     if !unchanged {
         let _ = fs::remove_file(&temp);
         return Err(format!(
-            "{} changed while I was waiting (Claude Code writes it too); nothing was written, \
+            "{} changed while I was waiting ({client} writes it too); nothing was written, \
              run `tessar setup` again",
             path.display()
         ));

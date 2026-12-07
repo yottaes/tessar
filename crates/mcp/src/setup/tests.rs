@@ -5,7 +5,7 @@ use chrono::TimeZone;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::hook::config_snippet;
+use crate::hook::{codex_config_snippet, config_snippet};
 
 const EXE: &str = "/opt/tessar/bin/tessar";
 
@@ -47,11 +47,12 @@ impl FakeFetcher {
 
 type Script = Box<dyn Fn(&[&str]) -> Result<CmdOutput, RunError> + Send + Sync>;
 
-/// A `claude` that only ever sees `mcp add` and `mcp remove`: `get` and
-/// `list` connect to the servers, so asking for them is a failure of the test.
+/// A `claude` and a `codex` that only ever see `mcp add` and `mcp remove`:
+/// `get`, `list` and `login` are not ours to run (the first two connect to
+/// the servers), so asking for them is a failure of the test.
 struct FakeRunner {
     script: Script,
-    calls: Mutex<Vec<Vec<String>>>,
+    calls: Mutex<Vec<(String, Vec<String>)>>,
 }
 
 impl FakeRunner {
@@ -69,27 +70,43 @@ impl FakeRunner {
         Self::new(|_| Ok(ok("")))
     }
 
+    /// The arguments of every `claude` run.
     fn calls(&self) -> Vec<String> {
+        self.calls_of("claude")
+    }
+
+    /// The arguments of every `codex` run.
+    fn codex_calls(&self) -> Vec<String> {
+        self.calls_of("codex")
+    }
+
+    fn calls_of(&self, program: &str) -> Vec<String> {
         self.calls
             .lock()
             .unwrap()
             .iter()
-            .map(|c| c.join(" "))
+            .filter(|(p, _)| p == program)
+            .map(|(_, c)| c.join(" "))
             .collect()
+    }
+
+    /// How many commands ran, whichever program.
+    fn runs(&self) -> usize {
+        self.calls.lock().unwrap().len()
     }
 }
 
 impl Runner for FakeRunner {
     fn run(&self, program: &str, args: &[&str]) -> Result<CmdOutput, RunError> {
-        assert_eq!(program, "claude");
+        assert!(matches!(program, "claude" | "codex"), "{program}");
         assert!(
-            !matches!(args.get(1), Some(&("get" | "list"))),
-            "`claude mcp get` and `list` start the servers: {args:?}"
+            matches!(args.get(..2), Some(["mcp", "add" | "remove"])),
+            "only `mcp add` and `mcp remove` may run, not `{program} {args:?}`"
         );
-        self.calls
-            .lock()
-            .unwrap()
-            .push(args.iter().map(|a| (*a).to_owned()).collect());
+        self.calls.lock().unwrap().push((
+            program.to_owned(),
+            args.iter().map(|a| (*a).to_owned()).collect(),
+        ));
         (self.script)(args)
     }
 }
@@ -157,6 +174,8 @@ impl Fixture {
             claude_json: dir.path().join("claude.json"),
             cwd: PathBuf::from("/work/project"),
             user_home: Some(PathBuf::from("/opt/tessar")),
+            codex_home: None,
+            codex_looked_at: dir.path().join("codex"),
             files: vec![
                 file(
                     "model",
@@ -229,8 +248,42 @@ impl Fixture {
         fs::write(&self.plan.claude_json, root.to_string()).unwrap();
     }
 
+    /// Codex is installed: its home exists.
+    fn with_codex(mut self) -> Self {
+        let home = self.plan.codex_looked_at.clone();
+        fs::create_dir_all(&home).unwrap();
+        self.plan.codex_home = Some(home);
+        self
+    }
+
+    fn codex_dir(&self) -> &Path {
+        &self.plan.codex_looked_at
+    }
+
+    fn codex_config(&self) -> PathBuf {
+        self.codex_dir().join("config.toml")
+    }
+
+    fn codex_hooks(&self) -> PathBuf {
+        self.codex_dir().join("hooks.json")
+    }
+
+    fn write_codex_config(&self, text: &str) {
+        fs::create_dir_all(self.codex_dir()).unwrap();
+        fs::write(self.codex_config(), text).unwrap();
+    }
+
+    fn write_codex_hooks(&self, text: &str) {
+        fs::create_dir_all(self.codex_dir()).unwrap();
+        fs::write(self.codex_hooks(), text).unwrap();
+    }
+
     fn backups(&self) -> Vec<PathBuf> {
-        let Ok(rd) = fs::read_dir(self.settings().parent().unwrap()) else {
+        self.backups_in(self.settings().parent().unwrap())
+    }
+
+    fn backups_in(&self, dir: &Path) -> Vec<PathBuf> {
+        let Ok(rd) = fs::read_dir(dir) else {
             return Vec::new();
         };
         let mut found: Vec<PathBuf> = rd
@@ -265,12 +318,15 @@ fn stdio(command: &str) -> Value {
     json!({"type": "stdio", "command": command, "args": ["mcp"], "env": {}})
 }
 
+/// Claude Code only: Codex is switched on by the tests that want it.
 fn only(models: bool, mcp: bool, hooks: bool) -> Options {
     Options {
         dry_run: false,
         models,
         mcp,
         hooks,
+        claude: true,
+        codex: false,
         allow_unverified: false,
     }
 }
@@ -1187,6 +1243,12 @@ fn secrets_never_reach_the_output() {
         redacted(&["mcp", "add", "-e", "A=b", "--", "x"]),
         "mcp add -e A=\u{2026} -- x"
     );
+    assert_eq!(
+        redacted(&[
+            "mcp", "add", "t", "--env", "A=b", "--env", "C=d=e", "--", "x"
+        ]),
+        "mcp add t --env A=\u{2026} --env C=\u{2026} -- x"
+    );
 }
 
 #[test]
@@ -1196,4 +1258,789 @@ fn a_number_a_value_cannot_hold_is_not_a_write_error() {
     let (outcome, out, _) = f.run(hooks(), &FakeRunner::working(), true);
     assert_eq!(outcome, Outcome::Complete, "{out}");
     assert!(f.read_settings().starts_with("{\"x\": 1e400,"));
+}
+
+// ---- Codex -----------------------------------------------------------------
+
+fn codex_only(mcp: bool, hooks: bool) -> Options {
+    Options {
+        claude: false,
+        codex: true,
+        ..only(false, mcp, hooks)
+    }
+}
+
+fn codex_mcp() -> Options {
+    codex_only(true, false)
+}
+
+fn codex_hooks() -> Options {
+    codex_only(false, true)
+}
+
+fn codex_add_cmd() -> String {
+    format!("mcp add tessar -- {EXE} mcp")
+}
+
+const SECRET: &str = "s3cr3t-value-123";
+
+const STALE_ENTRY: &str = "[mcp_servers.tessar]
+command = \"/old/tessar\"
+args = [\"mcp\"]
+
+[mcp_servers.tessar.env]
+TESSAR_HOME = \"s3cr3t-value-123\"
+";
+
+const STALE_WITH_KEYS: &str = "[mcp_servers.tessar]
+command = \"/old/tessar\"
+args = [\"mcp\"]
+startup_timeout_sec = 30
+enabled = true
+
+[mcp_servers.tessar.env]
+TESSAR_HOME = \"s3cr3t-value-123\"
+";
+
+#[test]
+fn without_a_codex_home_nothing_of_codex_is_touched() {
+    let f = Fixture::new();
+    f.claude_json(None, None);
+    f.write_settings("{}");
+    let runner = FakeRunner::working();
+    let opts = Options {
+        codex: true,
+        ..only(false, true, true)
+    };
+    let (outcome, out, _) = f.run(opts, &runner, true);
+    assert_eq!(outcome, Outcome::Complete, "{out}");
+    assert_eq!(runner.calls(), vec![add_cmd()]);
+    assert!(runner.codex_calls().is_empty());
+    assert!(!f.codex_dir().exists());
+    assert!(
+        out.contains(&format!(
+            "Codex: no {} directory, nothing to set up there.",
+            f.codex_dir().display()
+        )),
+        "{out}"
+    );
+    assert!(
+        !out.contains("Codex MCP server") && !out.contains("restart Codex"),
+        "{out}"
+    );
+    assert!(out.contains("next: restart Claude Code"), "{out}");
+}
+
+#[test]
+fn codex_alone_that_is_not_found_is_left_to_the_user() {
+    let f = Fixture::new();
+    let runner = FakeRunner::working();
+    let (outcome, out, _) = f.run(codex_only(true, true), &runner, true);
+    assert_eq!(outcome, Outcome::Incomplete, "{out}");
+    assert_eq!(runner.runs(), 0);
+    assert!(!f.codex_dir().exists());
+    assert!(out.contains("skipped  Codex: not found at"), "{out}");
+    assert!(out.contains("CODEX_HOME"), "{out}");
+    assert!(!out.contains("nothing to change"), "{out}");
+}
+
+#[test]
+fn an_unregistered_codex_server_is_added_after_a_yes() {
+    let f = Fixture::new().with_codex();
+    let runner = FakeRunner::working();
+    let (outcome, out, asked) = f.run(codex_mcp(), &runner, true);
+    assert_eq!(outcome, Outcome::Complete, "{out}");
+    assert_eq!(runner.codex_calls(), vec![codex_add_cmd()]);
+    assert_eq!(runner.runs(), 1);
+    assert_eq!(asked.len(), 1);
+    assert!(asked[0].contains("Codex"), "{asked:?}");
+    assert!(out.contains("Codex MCP server"), "{out}");
+    assert!(out.contains("done     tessar: registered with"), "{out}");
+    assert!(out.contains("next: restart Codex."), "{out}");
+    assert!(!out.contains("run /hooks"), "no hooks changed: {out}");
+    assert!(!out.contains("Claude Code"), "{out}");
+    assert!(!f.codex_config().exists(), "setup never writes config.toml");
+}
+
+#[test]
+fn a_codex_server_registered_with_this_binary_is_in_place() {
+    let f = Fixture::new().with_codex();
+    f.write_codex_config(&format!(
+        "[mcp_servers.tessar]\ncommand = \"{EXE}\"\nargs = [\"mcp\"]\nenabled = true\n\
+         startup_timeout_sec = 90\n\n[mcp_servers.tessar.env]\nTESSAR_HOME = \"/x\"\n"
+    ));
+    let before = fs::read(f.codex_config()).unwrap();
+    let runner = FakeRunner::working();
+    let (outcome, out, asked) = f.run(codex_mcp(), &runner, false);
+    assert_eq!(outcome, Outcome::Complete, "{out}");
+    assert!(asked.is_empty());
+    assert_eq!(runner.runs(), 0);
+    assert!(out.contains("in place tessar: registered with"), "{out}");
+    assert!(out.ends_with("nothing to change: everything requested is already in place.\n"));
+    assert_eq!(fs::read(f.codex_config()).unwrap(), before);
+}
+
+#[test]
+fn inline_tables_are_read_like_tables() {
+    let f = Fixture::new().with_codex();
+    f.write_codex_config(&format!(
+        "[mcp_servers]\nother = {{ command = \"x\" }}\ntessar = {{ command = \"{EXE}\", \
+         args = [\"mcp\"], env = {{ A = \"b\" }} }}\n"
+    ));
+    let runner = FakeRunner::working();
+    let (outcome, out, _) = f.run(codex_mcp(), &runner, false);
+    assert_eq!(outcome, Outcome::Complete, "{out}");
+    assert!(out.contains("in place"), "{out}");
+    assert_eq!(runner.runs(), 0);
+
+    f.write_codex_config(
+        "[mcp_servers]\ntessar = { command = \"/old/tessar\", args = [\"mcp\"], \
+         env = { TESSAR_HOME = \"s3cr3t-value-123\" } }\n",
+    );
+    let (outcome, out, _) = f.run(codex_mcp(), &runner, true);
+    assert_eq!(outcome, Outcome::Complete, "{out}");
+    assert_eq!(
+        runner.codex_calls(),
+        vec![format!(
+            "mcp add tessar --env TESSAR_HOME={SECRET} -- {EXE} mcp"
+        )]
+    );
+}
+
+#[test]
+fn a_stale_codex_entry_keeps_its_env() {
+    let f = Fixture::new().with_codex();
+    f.write_codex_config(STALE_ENTRY);
+    let runner = FakeRunner::working();
+    let dry = Options {
+        dry_run: true,
+        ..codex_mcp()
+    };
+    let (outcome, out, asked) = f.run(dry, &runner, true);
+    assert_eq!(outcome, Outcome::Complete, "{out}");
+    assert!(asked.is_empty() && runner.runs() == 0);
+    assert!(
+        out.contains("would    tessar: replace `/old/tessar mcp` with"),
+        "{out}"
+    );
+    assert!(out.contains("TESSAR_HOME"), "{out}");
+    assert!(!out.contains(SECRET), "{out}");
+
+    let (outcome, out, asked) = f.run(codex_mcp(), &runner, true);
+    assert_eq!(outcome, Outcome::Complete, "{out}");
+    assert_eq!(
+        runner.codex_calls(),
+        vec![format!(
+            "mcp add tessar --env TESSAR_HOME={SECRET} -- {EXE} mcp"
+        )],
+        "one command: add replaces the entry"
+    );
+    let question = &asked[0];
+    assert!(
+        question.contains("Codex") && question.contains("/old/tessar mcp"),
+        "{question}"
+    );
+    assert!(question.contains("TESSAR_HOME"), "{question}");
+    assert!(
+        out.contains("environment variables TESSAR_HOME are kept"),
+        "{out}"
+    );
+    assert!(
+        !out.contains(SECRET) && !question.contains(SECRET),
+        "{out}{question}"
+    );
+}
+
+#[test]
+fn a_stale_codex_entry_with_other_keys_is_left_to_the_user() {
+    let f = Fixture::new().with_codex();
+    f.write_codex_config(STALE_WITH_KEYS);
+    let runner = FakeRunner::working();
+    for yes in [true, false] {
+        let (outcome, out, asked) = f.run(codex_mcp(), &runner, yes);
+        assert_eq!(outcome, Outcome::Incomplete, "{out}");
+        assert!(asked.is_empty(), "nothing is asked, nothing is run");
+        assert_eq!(runner.runs(), 0);
+        assert!(out.contains("skipped  tessar:"), "{out}");
+        assert!(out.contains("startup_timeout_sec, enabled"), "{out}");
+        assert!(
+            out.contains(&format!("set `command = \"{EXE}\"` and `args = [\"mcp\"]`")),
+            "{out}"
+        );
+        assert!(out.contains("keep the rest"), "{out}");
+        assert!(!out.contains(SECRET), "{out}");
+        assert!(!out.contains("next:"), "{out}");
+    }
+    assert_eq!(
+        fs::read_to_string(f.codex_config()).unwrap(),
+        STALE_WITH_KEYS
+    );
+}
+
+#[test]
+fn an_env_name_that_cannot_be_an_argument_is_unknown() {
+    for name in ["\"\"", "\" \"", "\"A=B\"", "\"-A\""] {
+        let f = Fixture::new().with_codex();
+        f.write_codex_config(&format!(
+            "[mcp_servers.tessar]\ncommand = \"/old/tessar\"\nargs = [\"mcp\"]\n\
+             [mcp_servers.tessar.env]\n{name} = \"{SECRET}\"\n"
+        ));
+        let runner = FakeRunner::working();
+        let (outcome, out, asked) = f.run(codex_mcp(), &runner, true);
+        assert_eq!(outcome, Outcome::Incomplete, "{name}: {out}");
+        assert!(asked.is_empty() && runner.runs() == 0, "{name}");
+        assert!(out.contains("skipped"), "{out}");
+        assert!(!out.contains(SECRET), "{out}");
+    }
+}
+
+#[test]
+fn a_failing_codex_add_hides_the_env_values() {
+    let f = Fixture::new().with_codex();
+    f.write_codex_config(STALE_ENTRY);
+    // `codex` echoes the argument it rejected.
+    let runner = FakeRunner::new(|args| {
+        Ok(failed(&format!(
+            "error: invalid value '{}' for '--env <KEY=VALUE>'",
+            args[4]
+        )))
+    });
+    let (outcome, out, asked) = f.run(codex_mcp(), &runner, true);
+    assert_eq!(outcome, Outcome::Failed, "{out}");
+    assert!(out.contains("FAILED"), "{out}");
+    assert!(
+        out.contains("invalid value 'TESSAR_HOME=\u{2026}'"),
+        "{out}"
+    );
+    assert!(out.contains("--env TESSAR_HOME=\u{2026}"), "{out}");
+    assert!(out.contains("codex mcp add tessar"), "{out}");
+    assert!(!out.contains(SECRET), "{out}");
+    assert!(!asked.iter().any(|q| q.contains(SECRET)));
+    assert!(!out.contains("next:"), "{out}");
+}
+
+#[test]
+fn a_failing_claude_add_hides_the_env_values_in_its_stderr_too() {
+    let f = Fixture::new();
+    f.claude_json(
+        Some(
+            json!({"type": "stdio", "command": "/old/tessar", "args": ["mcp"],
+            "env": {"API_KEY": SECRET}}),
+        ),
+        None,
+    );
+    let runner = FakeRunner::new(|args| {
+        Ok(if args.get(1) == Some(&"add") {
+            failed(&format!("bad env {}", args[6]))
+        } else {
+            ok("")
+        })
+    });
+    let (outcome, out, _) = f.run(mcp(), &runner, true);
+    assert_eq!(outcome, Outcome::Failed, "{out}");
+    assert!(out.contains("bad env API_KEY=\u{2026}"), "{out}");
+    assert!(!out.contains(SECRET), "{out}");
+}
+
+#[test]
+fn a_codex_server_that_is_not_a_command_is_not_replaced() {
+    let f = Fixture::new().with_codex();
+    f.write_codex_config("[mcp_servers.tessar]\nurl = \"https://x.test/mcp\"\n");
+    let runner = FakeRunner::working();
+    let (outcome, out, asked) = f.run(codex_mcp(), &runner, true);
+    assert_eq!(outcome, Outcome::Incomplete, "{out}");
+    assert!(asked.is_empty());
+    assert_eq!(runner.runs(), 0);
+    assert!(out.contains("skipped"), "{out}");
+    assert!(out.contains("codex mcp remove tessar"), "{out}");
+    assert!(
+        out.contains(&format!("codex mcp add tessar -- {EXE} mcp")),
+        "{out}"
+    );
+}
+
+#[test]
+fn an_unreadable_codex_config_means_unknown_and_nothing_is_run() {
+    let shapes = [
+        "this is [not toml",
+        "[mcp_servers]\ntessar = \"x\"\n",
+        "[mcp_servers.tessar]\ncommand = 3\n",
+        "[mcp_servers.tessar]\ncommand = \"x\"\nargs = [1, 2]\n",
+        "[mcp_servers.tessar]\ncommand = \"x\"\n[mcp_servers.tessar.env]\nK = 1\n",
+    ];
+    for text in shapes {
+        let f = Fixture::new().with_codex();
+        f.write_codex_config(text);
+        let runner = FakeRunner::working();
+        let (outcome, out, asked) = f.run(codex_mcp(), &runner, true);
+        assert_eq!(outcome, Outcome::Incomplete, "{text}: {out}");
+        assert!(asked.is_empty() && runner.runs() == 0, "{text}");
+        assert!(
+            out.contains(&format!("codex mcp add tessar -- {EXE} mcp")),
+            "{out}"
+        );
+        assert_eq!(fs::read_to_string(f.codex_config()).unwrap(), text);
+    }
+}
+
+#[test]
+fn without_a_codex_binary_the_toml_is_printed() {
+    let f = Fixture::new().with_codex();
+    let runner = FakeRunner::new(|_| Err(RunError::NotFound));
+    let (outcome, out, _) = f.run(codex_mcp(), &runner, true);
+    assert_eq!(outcome, Outcome::Incomplete, "not Failed: {out}");
+    assert!(out.contains("`codex` was not found on PATH"), "{out}");
+    assert!(out.contains("[mcp_servers.tessar]"), "{out}");
+    assert!(out.contains(&format!("command = \"{EXE}\"")), "{out}");
+    assert!(out.contains("args = [\"mcp\"]"), "{out}");
+    assert!(
+        out.contains(&f.codex_config().display().to_string()),
+        "{out}"
+    );
+    assert!(!f.codex_config().exists());
+}
+
+#[test]
+fn without_a_codex_binary_an_existing_entry_is_edited_not_replaced() {
+    let f = Fixture::new().with_codex();
+    f.write_codex_config(STALE_ENTRY);
+    let runner = FakeRunner::new(|_| Err(RunError::NotFound));
+    let (outcome, out, _) = f.run(codex_mcp(), &runner, true);
+    assert_eq!(outcome, Outcome::Incomplete, "{out}");
+    assert!(out.contains("`codex` was not found on PATH"), "{out}");
+    assert!(
+        out.contains(&format!("set `command = \"{EXE}\"` and `args = [\"mcp\"]`")),
+        "{out}"
+    );
+    assert!(out.contains("keep the rest"), "{out}");
+    assert!(
+        !out.contains("[mcp_servers.tessar]\n"),
+        "no whole table: {out}"
+    );
+    assert!(!out.contains(SECRET), "{out}");
+}
+
+#[test]
+fn an_unconfirmed_codex_registration_is_left_and_a_dry_run_changes_nothing() {
+    let f = Fixture::new().with_codex();
+    let runner = FakeRunner::working();
+    let (outcome, out, asked) = f.run(codex_mcp(), &runner, false);
+    assert_eq!(outcome, Outcome::Incomplete, "{out}");
+    assert_eq!(asked.len(), 1);
+    assert_eq!(runner.runs(), 0);
+    assert!(out.contains("skipped"), "{out}");
+    assert!(
+        out.contains(&format!("codex mcp add tessar -- {EXE} mcp")),
+        "{out}"
+    );
+    assert!(
+        !out.contains("next:") && !out.contains("already in place"),
+        "{out}"
+    );
+
+    let dry = Options {
+        dry_run: true,
+        ..codex_only(true, true)
+    };
+    let (outcome, out, asked) = f.run(dry, &runner, true);
+    assert_eq!(outcome, Outcome::Complete, "{out}");
+    assert!(asked.is_empty());
+    assert_eq!(runner.runs(), 0);
+    assert_eq!(out.matches("\n  would").count(), 2, "{out}");
+    assert!(!f.codex_config().exists() && !f.codex_hooks().exists());
+    assert!(!out.contains("next:"), "{out}");
+}
+
+#[test]
+fn a_missing_hooks_json_is_created_with_the_two_hooks() {
+    let f = Fixture::new().with_codex();
+    let (outcome, out, asked) = f.run(codex_hooks(), &FakeRunner::working(), true);
+    assert_eq!(outcome, Outcome::Complete, "{out}");
+    assert_eq!(asked.len(), 1);
+    assert!(!asked[0].contains("secrets"), "{asked:?}");
+    assert_eq!(
+        fs::read_to_string(f.codex_hooks()).unwrap(),
+        codex_config_snippet(Path::new(EXE))
+    );
+    assert_eq!(mode(&f.codex_hooks()), 0o600);
+    assert!(f.backups_in(f.codex_dir()).is_empty());
+    assert!(out.contains("hooks.json:"), "{out}");
+    assert!(out.contains("next: restart Codex."), "{out}");
+    assert!(out.contains("run /hooks"), "{out}");
+    assert!(
+        !out.contains("settings.json") && !out.contains("restart Claude Code"),
+        "{out}"
+    );
+}
+
+const OTHER_HOOKS: &str = r#"{
+  "description": "Hooks of my other tools",
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup",
+        "hooks": [
+          { "type": "command", "command": "/usr/local/bin/other-tool session-start", "timeout": 30 }
+        ]
+      },
+      {
+        "hooks": [
+          { "type": "command", "command": "echo hello", "timeout": 5 }
+        ]
+      }
+    ]
+  }
+}
+"#;
+
+#[test]
+fn other_codex_hooks_survive_and_the_old_file_is_backed_up() {
+    let f = Fixture::new().with_codex();
+    f.write_codex_hooks(OTHER_HOOKS);
+    let runner = FakeRunner::working();
+    let (outcome, out, asked) = f.run(codex_hooks(), &runner, true);
+    assert_eq!(outcome, Outcome::Complete, "{out}");
+    assert_eq!(runner.runs(), 0);
+    assert!(
+        asked[0].contains("tessar-backup") && !asked[0].contains("secrets"),
+        "{asked:?}"
+    );
+    let merged = fs::read_to_string(f.codex_hooks()).unwrap();
+    // Everything up to the end of the last SessionStart group is as it was.
+    let keep = OTHER_HOOKS.rfind("\n    ]").unwrap();
+    assert!(merged.starts_with(&OTHER_HOOKS[..keep]), "{merged}");
+    assert!(merged.ends_with("\n  }\n}\n"), "{merged}");
+    let json: Value = serde_json::from_str(&merged).unwrap();
+    let original: Value = serde_json::from_str(OTHER_HOOKS).unwrap();
+    assert_eq!(json["description"], original["description"]);
+    assert_eq!(
+        json["hooks"]["SessionStart"][0],
+        original["hooks"]["SessionStart"][0]
+    );
+    assert_eq!(
+        json["hooks"]["SessionStart"][1],
+        original["hooks"]["SessionStart"][1]
+    );
+    assert_eq!(
+        json["hooks"]["SessionStart"][2]["hooks"][0]["command"],
+        format!("{EXE} hook session")
+    );
+    assert_eq!(
+        json["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"],
+        format!("{EXE} hook prompt")
+    );
+    let wanted: Value = serde_json::from_str(&codex_config_snippet(Path::new(EXE))).unwrap();
+    assert_eq!(
+        json["hooks"]["SessionStart"][2],
+        wanted["hooks"]["SessionStart"][0]
+    );
+    let events: Vec<&String> = json["hooks"].as_object().unwrap().keys().collect();
+    assert_eq!(events, ["SessionStart", "UserPromptSubmit"]);
+    // The old file is kept, next to the new one.
+    let backups = f.backups_in(f.codex_dir());
+    assert_eq!(backups.len(), 1);
+    assert_eq!(fs::read_to_string(&backups[0]).unwrap(), OTHER_HOOKS);
+    assert!(out.contains("the old file is saved as"), "{out}");
+
+    // A second run is a no-op.
+    let (outcome, out, asked) = f.run(codex_hooks(), &runner, true);
+    assert_eq!(outcome, Outcome::Complete, "{out}");
+    assert!(asked.is_empty());
+    assert_eq!(fs::read_to_string(f.codex_hooks()).unwrap(), merged);
+    assert_eq!(f.backups_in(f.codex_dir()).len(), 1);
+    assert!(
+        out.contains("in place hooks.json: the hooks are in"),
+        "{out}"
+    );
+    assert!(!out.contains("run /hooks"), "{out}");
+    assert!(out.ends_with("nothing to change: everything requested is already in place.\n"));
+}
+
+#[test]
+fn a_stale_codex_hook_is_updated_in_place() {
+    let f = Fixture::new().with_codex();
+    f.write_codex_hooks(&codex_config_snippet(Path::new("/old/bin/tessar")));
+    let (outcome, out, _) = f.run(codex_hooks(), &FakeRunner::working(), true);
+    assert_eq!(outcome, Outcome::Complete, "{out}");
+    assert_eq!(
+        fs::read_to_string(f.codex_hooks()).unwrap(),
+        codex_config_snippet(Path::new(EXE))
+    );
+    assert!(out.contains("point the tessar hooks for"), "{out}");
+    assert!(
+        out.contains("run /hooks"),
+        "updated hooks need trust again: {out}"
+    );
+    assert_eq!(f.backups_in(f.codex_dir()).len(), 1);
+}
+
+#[test]
+fn the_agent_hooks_never_reach_hooks_json() {
+    let snippet = codex_config_snippet(Path::new(EXE));
+    let json: Value = serde_json::from_str(&snippet).unwrap();
+    let events: Vec<&String> = json["hooks"].as_object().unwrap().keys().collect();
+    assert_eq!(events, ["SessionStart", "UserPromptSubmit"]);
+    assert!(!snippet.contains("hook agent") && !snippet.contains("hook subagent"));
+    assert_eq!(
+        json["hooks"]["UserPromptSubmit"][0]["hooks"][0]["timeout"],
+        20
+    );
+    assert_eq!(json["hooks"]["SessionStart"][0]["hooks"][0]["timeout"], 60);
+    assert_eq!(
+        json["hooks"]["SessionStart"][0]["matcher"],
+        "startup|resume|clear|compact"
+    );
+
+    let f = Fixture::new().with_codex();
+    f.write_codex_hooks("{}\n");
+    let (outcome, out, _) = f.run(codex_hooks(), &FakeRunner::working(), true);
+    assert_eq!(outcome, Outcome::Complete, "{out}");
+    let written = fs::read_to_string(f.codex_hooks()).unwrap();
+    assert!(!written.contains("PreToolUse") && !written.contains("SubagentStart"));
+}
+
+#[test]
+fn a_codex_hook_in_a_form_that_is_not_understood_names_hooks_json() {
+    let f = Fixture::new().with_codex();
+    f.write_codex_hooks(
+        r#"{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"env X=1 /p/tessar hook prompt"}]}]}}"#,
+    );
+    let (outcome, out, _) = f.run(codex_hooks(), &FakeRunner::working(), true);
+    assert_eq!(outcome, Outcome::Failed, "{out}");
+    assert!(out.contains("FAILED"), "{out}");
+    assert!(out.contains("hooks.json: in "), "{out}");
+    assert!(out.contains("hook <prompt|session>`"), "{out}");
+    assert!(!out.contains("subagent"), "{out}");
+}
+
+#[test]
+fn only_changed_codex_hooks_ask_for_trust() {
+    let f = Fixture::new().with_codex();
+    f.write_codex_hooks(&codex_config_snippet(Path::new(EXE)));
+    let runner = FakeRunner::working();
+    // The registration changes, the hooks do not.
+    let (outcome, out, _) = f.run(codex_only(true, true), &runner, true);
+    assert_eq!(outcome, Outcome::Complete, "{out}");
+    assert!(out.contains("next: restart Codex."), "{out}");
+    assert!(!out.contains("run /hooks"), "{out}");
+    // The other way round.
+    f.write_codex_config(&format!(
+        "[mcp_servers.tessar]\ncommand = \"{EXE}\"\nargs = [\"mcp\"]\n"
+    ));
+    f.write_codex_hooks("{}");
+    let (_, out, _) = f.run(codex_only(true, true), &runner, true);
+    assert!(out.contains("next: restart Codex."), "{out}");
+    assert!(out.contains("run /hooks"), "{out}");
+    assert!(out.contains("trust"), "{out}");
+}
+
+#[test]
+fn no_codex_runs_no_codex_step_and_no_claude_runs_no_claude_step() {
+    let f = Fixture::new().with_codex();
+    f.write_settings("{}");
+    f.claude_json(None, None);
+    let runner = FakeRunner::working();
+    let opts = Options {
+        codex: false,
+        ..only(false, true, true)
+    };
+    let (outcome, out, _) = f.run(opts, &runner, true);
+    assert_eq!(outcome, Outcome::Complete, "{out}");
+    assert!(runner.codex_calls().is_empty());
+    assert!(!out.contains("Codex"), "{out}");
+    assert!(!f.codex_hooks().exists() && !f.codex_config().exists());
+
+    let f = Fixture::new().with_codex();
+    f.write_settings("{\"theme\":\"dark\"}");
+    f.claude_json(None, None);
+    let runner = FakeRunner::working();
+    let opts = Options {
+        claude: false,
+        codex: true,
+        ..only(false, true, true)
+    };
+    let (outcome, out, _) = f.run(opts, &runner, true);
+    assert_eq!(outcome, Outcome::Complete, "{out}");
+    assert!(runner.calls().is_empty());
+    assert_eq!(runner.codex_calls(), vec![codex_add_cmd()]);
+    assert_eq!(f.read_settings(), "{\"theme\":\"dark\"}");
+    assert!(f.codex_hooks().is_file());
+    assert!(
+        !out.contains("\nMCP server\n") && !out.starts_with("MCP server\n"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("\nhooks\n") && !out.starts_with("hooks\n"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("settings.json") && !out.contains("Claude Code"),
+        "{out}"
+    );
+}
+
+#[test]
+fn claude_and_codex_changes_get_their_own_closing_lines() {
+    let f = Fixture::new().with_codex();
+    f.claude_json(Some(stdio(EXE)), None);
+    f.write_settings(&config_snippet(Path::new(EXE)));
+    let runner = FakeRunner::working();
+    let both = Options {
+        codex: true,
+        ..only(false, true, true)
+    };
+    let (outcome, out, _) = f.run(both, &runner, true);
+    assert_eq!(outcome, Outcome::Complete, "{out}");
+    assert!(
+        !out.contains("restart Claude Code"),
+        "Claude Code did not change: {out}"
+    );
+    assert!(out.contains("next: restart Codex."), "{out}");
+    let at = |needle: &str| {
+        out.find(needle)
+            .unwrap_or_else(|| panic!("{needle}: {out}"))
+    };
+    assert!(at("Codex MCP server") < at("Codex hooks"));
+    assert!(at("\nhooks\n") < at("Codex MCP server"));
+}
+
+#[test]
+fn a_model_download_asks_for_a_restart_of_the_clients_that_are_set_up() {
+    // Claude Code only: as before.
+    let f = Fixture::new().with_codex();
+    let (_, out, _) = f.run(only(true, false, false), &FakeRunner::working(), false);
+    assert!(out.contains("next: restart Claude Code"), "{out}");
+    assert!(!out.contains("restart Codex"), "{out}");
+    // Codex only.
+    let f = Fixture::new().with_codex();
+    let opts = Options {
+        claude: false,
+        codex: true,
+        ..only(true, true, false)
+    };
+    let runner = FakeRunner::working();
+    let (_, out, _) = f.run(opts, &runner, false);
+    assert!(f.plan.files[0].dest.is_file());
+    assert!(out.contains("next: restart Codex."), "{out}");
+    assert!(!out.contains("Claude Code"), "{out}");
+    // Codex wanted but not found: nothing to restart.
+    let f = Fixture::new();
+    let opts = Options {
+        claude: false,
+        codex: true,
+        ..only(true, true, false)
+    };
+    let (_, out, _) = f.run(opts, &FakeRunner::working(), false);
+    assert!(!out.contains("restart"), "{out}");
+}
+
+#[test]
+fn a_failed_claude_step_does_not_hide_what_changed_for_codex() {
+    let f = Fixture::new().with_codex();
+    f.claude_json(None, None);
+    // `claude` is missing, `codex` works.
+    let runner = SplitRunner;
+    let mut prompt = Answer {
+        yes: true,
+        ..Answer::default()
+    };
+    let mut out = Vec::new();
+    let opts = Options {
+        codex: true,
+        ..only(false, true, true)
+    };
+    let outcome = Setup::new(&f.plan, opts, &f.fetcher, &runner, &mut prompt, &mut out).run();
+    let out = String::from_utf8(out).unwrap();
+    assert_eq!(outcome, Outcome::Failed, "{out}");
+    assert!(out.contains("FAILED"), "{out}");
+    assert!(!out.contains("restart Claude Code"), "{out}");
+    assert!(out.contains("next: restart Codex."), "{out}");
+    assert!(out.contains("run /hooks"), "{out}");
+}
+
+#[test]
+fn a_failed_codex_step_does_not_hide_what_changed_for_claude() {
+    let f = Fixture::new().with_codex();
+    f.claude_json(None, None);
+    // `claude` works, `codex mcp add` fails.
+    let runner = OneWorks("claude");
+    let mut prompt = Answer {
+        yes: true,
+        ..Answer::default()
+    };
+    let mut out = Vec::new();
+    let opts = Options {
+        codex: true,
+        ..only(false, true, false)
+    };
+    let outcome = Setup::new(&f.plan, opts, &f.fetcher, &runner, &mut prompt, &mut out).run();
+    let out = String::from_utf8(out).unwrap();
+    assert_eq!(outcome, Outcome::Failed, "{out}");
+    assert!(out.contains("FAILED"), "{out}");
+    assert!(out.contains("next: restart Claude Code"), "{out}");
+    assert!(!out.contains("restart Codex"), "{out}");
+}
+
+#[test]
+fn downloaded_models_are_a_change_even_with_no_client_to_restart() {
+    let f = Fixture::new();
+    let opts = Options {
+        claude: false,
+        codex: false,
+        allow_unverified: true,
+        ..only(true, false, false)
+    };
+    let mut fetcher = FakeFetcher::default();
+    for file in &f.plan.files {
+        fetcher.bodies.insert(file.url.clone(), b"x".to_vec());
+    }
+    let runner = FakeRunner::working();
+    let mut prompt = Answer::default();
+    let mut out = Vec::new();
+    let outcome = Setup::new(&f.plan, opts, &fetcher, &runner, &mut prompt, &mut out).run();
+    let out = String::from_utf8(out).unwrap();
+    assert_eq!(outcome, Outcome::Complete, "{out}");
+    assert!(out.contains("downloaded to"), "{out}");
+    assert!(!out.contains("nothing to change"), "{out}");
+    assert!(!out.contains("next:"), "{out}");
+}
+
+#[test]
+fn a_value_inside_a_longer_one_does_not_leave_the_rest_in_stderr() {
+    let args = [
+        "mcp",
+        "add",
+        "tessar",
+        "--env",
+        "DIR=/data",
+        "--env",
+        "TOKEN=/data/s3kret",
+    ];
+    let shown = scrub("bad 'DIR=/data' and 'TOKEN=/data/s3kret'", &args);
+    assert_eq!(shown, "bad 'DIR=\u{2026}' and 'TOKEN=\u{2026}'");
+}
+
+/// Only the named program runs (and succeeds); the other is not found.
+struct OneWorks(&'static str);
+
+impl Runner for OneWorks {
+    fn run(&self, program: &str, _: &[&str]) -> Result<CmdOutput, RunError> {
+        if program == self.0 {
+            Ok(ok(""))
+        } else {
+            Err(RunError::Other("exit 1".to_owned()))
+        }
+    }
+}
+
+/// No `claude`; a `codex` that works.
+struct SplitRunner;
+
+impl Runner for SplitRunner {
+    fn run(&self, program: &str, _: &[&str]) -> Result<CmdOutput, RunError> {
+        match program {
+            "codex" => Ok(ok("")),
+            _ => Err(RunError::NotFound),
+        }
+    }
 }

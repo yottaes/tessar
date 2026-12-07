@@ -103,13 +103,14 @@ const PROMPT_HEADER: &str = "Memory (tessar) relevant to this message; call `rec
 /// The same for a subagent, whose context starts with its task.
 const AGENT_HEADER: &str = "Memory (tessar) relevant to this task; call `recall` for more:";
 
-/// What Claude Code sends a hook on stdin. Unknown fields are ignored.
+/// What Claude Code or Codex sends a hook on stdin; the fields used here have
+/// the same names in both. Unknown fields are ignored.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct HookInput {
     /// The conversation's id.
     pub session_id: String,
-    /// The directory Claude Code runs in.
+    /// The directory the client runs in.
     pub cwd: String,
     /// `UserPromptSubmit`: the user's text.
     pub prompt: String,
@@ -1656,8 +1657,28 @@ pub(crate) fn shell_word(path: &str) -> String {
 /// The `hooks` object to paste into `~/.claude/settings.json`, with the
 /// absolute path of the binary `exe`.
 pub fn config_snippet(exe: &Path) -> String {
+    render(&all_hooks(exe))
+}
+
+/// The `hooks` object to paste into Codex's `hooks.json`: the prompt and
+/// session hooks of [`config_snippet`]. Codex has no counterpart of the
+/// subagent hooks wired here.
+pub fn codex_config_snippet(exe: &Path) -> String {
+    let mut snippet = all_hooks(exe);
+    if let Some(hooks) = snippet["hooks"].as_object_mut() {
+        hooks.retain(|event, _| matches!(event.as_str(), "UserPromptSubmit" | "SessionStart"));
+    }
+    render(&snippet)
+}
+
+fn render(snippet: &Value) -> String {
+    serde_json::to_string_pretty(snippet).expect("plain JSON") + "\n"
+}
+
+/// All four hooks, as Claude Code has them.
+fn all_hooks(exe: &Path) -> Value {
     let exe = shell_word(&exe.display().to_string());
-    let snippet = json!({
+    json!({
         "hooks": {
             "UserPromptSubmit": [{
                 "hooks": [{
@@ -1690,8 +1711,7 @@ pub fn config_snippet(exe: &Path) -> String {
                 }],
             }],
         },
-    });
-    serde_json::to_string_pretty(&snippet).expect("plain JSON") + "\n"
+    })
 }
 
 #[cfg(test)]

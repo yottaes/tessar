@@ -1,4 +1,5 @@
-//! Merging the tessar hooks into the text of `settings.json`.
+//! Merging the tessar hooks into the text of a hooks file: `settings.json` of
+//! Claude Code, or `hooks.json` of Codex (the same JSON shape).
 //!
 //! The file is never parsed into a value and printed again: that would sort
 //! keys, reformat numbers and drop what it does not understand. Instead the
@@ -29,7 +30,7 @@ use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use serde_json::value::RawValue;
 
-use crate::hook::{config_snippet, shell_word};
+use crate::hook::shell_word;
 
 /// The result of a merge.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -78,22 +79,25 @@ impl Merged {
 /// of `settings.json` (`None` or blank: no file). Nothing is changed on `Err`.
 #[cfg(test)]
 pub(super) fn merge(text: Option<&str>, exe: &Path) -> Result<Merged, String> {
-    merge_for(text, exe, None)
+    merge_for(text, &crate::hook::config_snippet(exe), exe, None)
 }
 
-/// [`merge`] where `home` is what `~` and `$HOME` mean in a hook command.
+/// [`merge`] for the hooks in `snippet` (the output of `config_snippet` or
+/// `codex_config_snippet`), where `home` is what `~` and `$HOME` mean in a
+/// hook command.
 pub(super) fn merge_for(
     text: Option<&str>,
+    snippet: &str,
     exe: &Path,
     home: Option<&Path>,
 ) -> Result<Merged, String> {
-    let merged = merge_once(text, exe, home)?;
+    let merged = merge_once(text, snippet, exe, home)?;
     if !merged.changed() {
         return Ok(merged);
     }
     // What was written must read as intended: the same other settings, and
     // nothing left to do.
-    let again = merge_once(Some(&merged.text), exe, home)
+    let again = merge_once(Some(&merged.text), snippet, exe, home)
         .map_err(|e| format!("internal error: the merged text does not parse ({e})"))?;
     if again.changed() || other_members(text, &merged.text) != Some(true) {
         return Err("internal error: the merged text is not what was meant".to_owned());
@@ -122,17 +126,22 @@ fn other_members(old: Option<&str>, new: &str) -> Option<bool> {
 
 type Edit = (usize, usize, String);
 
-fn merge_once(text: Option<&str>, exe: &Path, home: Option<&Path>) -> Result<Merged, String> {
-    let snippet: Value =
-        serde_json::from_str(&config_snippet(exe)).map_err(|e| format!("internal error: {e}"))?;
-    let wanted = snippet
+fn merge_once(
+    text: Option<&str>,
+    snippet: &str,
+    exe: &Path,
+    home: Option<&Path>,
+) -> Result<Merged, String> {
+    let wanted: Value =
+        serde_json::from_str(snippet).map_err(|e| format!("internal error: {e}"))?;
+    let wanted = wanted
         .get("hooks")
         .and_then(Value::as_object)
         .ok_or("internal error: the hooks snippet has no `hooks`")?;
 
     let Some(text) = text.filter(|t| !t.trim().is_empty()) else {
         return Ok(Merged {
-            text: config_snippet(exe),
+            text: snippet.to_owned(),
             added: wanted.keys().cloned().collect(),
             ..Merged::default()
         });
@@ -692,6 +701,7 @@ fn classify(command: &str, kind: &str, exe: &Path, home: Option<&Path>) -> Found
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hook::config_snippet;
 
     const EXE: &str = "/opt/tessar/bin/tessar";
 
@@ -882,7 +892,7 @@ mod tests {
             Found::Update(format!("{EXE} hook prompt"))
         );
         let text = r#"{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"~/bin/tessar hook prompt"}]}]}}"#;
-        let m = merge_for(Some(text), exe(), home).unwrap();
+        let m = merge_for(Some(text), &config_snippet(exe()), exe(), home).unwrap();
         assert!(m.conflicts.is_empty() && m.updated.is_empty());
         assert!(m.text.contains("~/bin/tessar hook prompt"));
     }

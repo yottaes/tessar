@@ -36,12 +36,9 @@ pub(super) enum Lookup {
 impl Registration {
     /// Registered as `<exe> mcp`.
     pub fn is_setup_of(&self, exe: &Path) -> bool {
-        let Some(command) = &self.command else {
-            return false;
-        };
-        let command = Path::new(command);
-        let same = command == exe || command.canonicalize().is_ok_and(|c| c == exe);
-        same && self.args == ["mcp"]
+        self.command
+            .as_deref()
+            .is_some_and(|command| is_setup_of(command, &self.args, exe))
     }
 
     pub fn describe(&self) -> String {
@@ -75,6 +72,13 @@ impl Registration {
         args.extend(self.args.iter().cloned());
         Some(args)
     }
+}
+
+/// Whether `command args` is `<exe> mcp`: the command is `exe` or a link to it.
+pub(super) fn is_setup_of(command: &str, args: &[String], exe: &Path) -> bool {
+    let command = Path::new(command);
+    let same = command == exe || command.canonicalize().is_ok_and(|c| c == exe);
+    same && args == ["mcp"]
 }
 
 pub(super) fn read(path: &Path, cwd: &Path) -> Lookup {
